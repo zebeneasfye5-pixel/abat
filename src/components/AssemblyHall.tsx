@@ -32,7 +32,13 @@ import {
   Eye,
 } from 'lucide-react';
 import { UserProfile } from '../types';
-import { fetchLiveKitToken, fetchWebRTCConfig, getRealtimeWsUrl } from '../services/api';
+import {
+  DEFAULT_FAST_RTC_CONFIG,
+  fetchLiveKitToken,
+  fetchWebRTCConfig,
+  getCachedWebRTCConfig,
+  getRealtimeWsUrl,
+} from '../services/api';
 import { toggleSpiritualHymn, stopSpiritualHymn, playChurchBell } from '../utils/audio';
 import { WsMediaAudioPlayer, WsMediaSender } from '../utils/wsMediaRelay';
 import {
@@ -671,13 +677,10 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
   const wsAudioPlayerRef = useRef<WsMediaAudioPlayer | null>(null);
   const wsMediaSenderRef = useRef<WsMediaSender | null>(null);
   const rtcConfigRef = useRef<RTCConfiguration>({
-    iceCandidatePoolSize: 4,
-    iceServers: [
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-    ],
+    iceCandidatePoolSize: 6,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceServers: getCachedWebRTCConfig()?.iceServers || DEFAULT_FAST_RTC_CONFIG.iceServers,
   });
   const isMicOnRef = useRef(isMicOn);
   isMicOnRef.current = isMicOn;
@@ -758,15 +761,16 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       localStream.getTracks().forEach((track) => {
         pc.addTrack(track, localStream);
       });
-      if (localStream.getVideoTracks().length === 0) {
-        pc.addTransceiver('video', { direction: 'recvonly' });
-      }
       if (localStream.getAudioTracks().length === 0) {
-        pc.addTransceiver('audio', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
+      }
+      if (localStream.getVideoTracks().length === 0) {
+        pc.addTransceiver('video', { direction: 'sendrecv' });
       }
     } else {
-      pc.addTransceiver('video', { direction: 'recvonly' });
-      pc.addTransceiver('audio', { direction: 'recvonly' });
+      // Pre-allocate sendrecv transceivers so ICE/SDP connects in <50ms before camera/mic resolves
+      pc.addTransceiver('audio', { direction: 'sendrecv' });
+      pc.addTransceiver('video', { direction: 'sendrecv' });
     }
 
     pc.onicecandidate = (event) => {
@@ -971,24 +975,30 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       let keepaliveTimer: number | null = null;
       let diagTimer: number | null = null;
 
-      // Launch Media, ICE/SFU Config, LiveKit SDK/Token, and WebSocket Signaling IN PARALLEL for instant video & audio startup!
-      const rtcConfigPromise = fetchWebRTCConfig().then((extConfig) => {
+      // Launch Media, ICE/SFU Config, and WebSocket Signaling IN PARALLEL for instant peer connection!
+      const cachedExt = getCachedWebRTCConfig();
+      const rtcConfigPromise = cachedExt
+        ? Promise.resolve(cachedExt)
+        : fetchWebRTCConfig().then((extConfig) => {
+            rtcConfigRef.current = {
+              iceServers: extConfig.iceServers,
+              iceCandidatePoolSize: 6,
+              bundlePolicy: 'max-bundle',
+              rtcpMuxPolicy: 'require',
+            };
+            return extConfig;
+          });
+
+      if (cachedExt) {
         rtcConfigRef.current = {
-          iceServers: extConfig.iceServers,
+          iceServers: cachedExt.iceServers,
           iceCandidatePoolSize: 6,
           bundlePolicy: 'max-bundle',
           rtcpMuxPolicy: 'require',
         };
-        return extConfig;
-      });
+      }
 
-      const lkImportPromise = import('livekit-client');
-      const lkTokenPromise = fetchLiveKitToken(
-        ROOM_ID,
-        selfPeerIdRef.current,
-        user.baptismalName || user.fullName || 'ተሳታፊ',
-        true
-      ).catch(() => ({ sfuConfigured: false } as { sfuConfigured: boolean; url?: string; token?: string }));
+      let lkImportPromise: Promise<typeof import('livekit-client')> | null = null;
 
       const publishStreamToLiveKit = async (lkRoom: any, Track: any, stream: MediaStream) => {
         const qSpec = QUALITY_MAP[videoQualityRef.current];
@@ -1081,43 +1091,52 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
         // If LiveKit connected before camera/mic finished, publish tracks immediately
         if (liveKitRoomRef.current) {
           try {
-            const { Track } = await lkImportPromise;
+            const { Track } = await (lkImportPromise || import('livekit-client'));
             await publishStreamToLiveKit(liveKitRoomRef.current, Track, acquiredStream);
           } catch {}
         } else if (peerConnectionsRef.current.size > 0) {
-          // If WebRTC P2P connections opened before getUserMedia resolved, attach tracks & renegotiate
-          for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
-            for (const t of acquiredStream.getTracks()) {
-              const matching = pc.getTransceivers().find(
-                (tr) => tr.sender?.track?.kind === t.kind || tr.receiver?.track?.kind === t.kind
-              );
-              if (matching) {
-                try {
-                  matching.direction = 'sendrecv';
-                  await matching.sender.replaceTrack(t);
-                } catch {}
-              } else {
-                pc.addTrack(t, acquiredStream);
-              }
-            }
-            await applyStudioEncoderTuning(pc, videoQualityRef.current);
-            if (pc.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
-              try {
-                const offer = await pc.createOffer();
-                const tunedSdp = preferRobustOpusSdp(offer.sdp);
-                const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
-                await pc.setLocalDescription(tunedOffer);
-                wsRef.current.send(
-                  JSON.stringify({
-                    type: 'webrtc-signal',
-                    roomId: ROOM_ID,
-                    targetPeerId: peerId,
-                    signal: { sdp: tunedOffer },
-                  })
+          // Swap tracks directly into pre-allocated sendrecv transceivers (0ms delay, no extra offer round-trip needed)
+          await Promise.all(
+            Array.from(peerConnectionsRef.current.entries()).map(async ([peerId, pc]) => {
+              let needsRenegotiation = false;
+              for (const t of acquiredStream.getTracks()) {
+                const matching = pc.getTransceivers().find(
+                  (tr) => tr.sender?.track?.kind === t.kind || tr.receiver?.track?.kind === t.kind
                 );
-              } catch {}
-            }
-          }
+                if (matching) {
+                  try {
+                    if (matching.direction !== 'sendrecv') {
+                      matching.direction = 'sendrecv';
+                      needsRenegotiation = true;
+                    }
+                    await matching.sender.replaceTrack(t);
+                  } catch {
+                    needsRenegotiation = true;
+                  }
+                } else {
+                  pc.addTrack(t, acquiredStream);
+                  needsRenegotiation = true;
+                }
+              }
+              await applyStudioEncoderTuning(pc, videoQualityRef.current);
+              if (needsRenegotiation && pc.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
+                try {
+                  const offer = await pc.createOffer();
+                  const tunedSdp = preferRobustOpusSdp(offer.sdp);
+                  const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
+                  await pc.setLocalDescription(tunedOffer);
+                  wsRef.current.send(
+                    JSON.stringify({
+                      type: 'webrtc-signal',
+                      roomId: ROOM_ID,
+                      targetPeerId: peerId,
+                      signal: { sdp: tunedOffer },
+                    })
+                  );
+                } catch {}
+              }
+            })
+          );
         }
 
         if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1136,13 +1155,21 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
       const sfuConnectPromise = (async (): Promise<boolean> => {
         try {
-          const [extConfig, lkData, lkSdk] = await Promise.all([
-            rtcConfigPromise,
-            lkTokenPromise,
+          const extConfig = await rtcConfigPromise;
+          if (isCancelled || !extConfig.sfuConfigured) {
+            return false;
+          }
+          lkImportPromise = import('livekit-client');
+          const [lkData, lkSdk] = await Promise.all([
+            fetchLiveKitToken(
+              ROOM_ID,
+              selfPeerIdRef.current,
+              user.baptismalName || user.fullName || 'ተሳታፊ',
+              true
+            ).catch(() => ({ sfuConfigured: false } as { sfuConfigured: boolean; url?: string; token?: string })),
             lkImportPromise,
           ]);
-          if (isCancelled) return false;
-          if (!extConfig.sfuConfigured || !lkData.sfuConfigured || !lkData.url || !lkData.token) {
+          if (isCancelled || !lkData.sfuConfigured || !lkData.url || !lkData.token) {
             return false;
           }
 
@@ -1320,7 +1347,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           setWsConnected(false);
           if (keepaliveTimer) clearInterval(keepaliveTimer);
           if (!isCancelled) {
-            reconnectTimer = window.setTimeout(connectWebSocket, 2500);
+            reconnectTimer = window.setTimeout(connectWebSocket, 800);
           }
         };
 
@@ -1391,8 +1418,8 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
               const sfuActive = await sfuConnectPromise;
               if (sfuActive || liveKitRoomRef.current) return;
-              await mediaPromise.catch(() => null);
-              await rtcConfigPromise.catch(() => null);
+              // Never wait on camera/mic getUserMedia here: send WebRTC offers IMMEDIATELY in parallel!
+              await Promise.race([rtcConfigPromise.catch(() => null), new Promise((r) => setTimeout(r, 200))]);
 
               // Close any stale peer connections before creating fresh ones for reconnected room-state
               peerConnectionsRef.current.forEach((pc) => pc.close());
@@ -1420,21 +1447,25 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 }))
               );
 
-              for (const p of existing) {
-                const pc = createPeerConnection(p.peerId);
-                const offer = await pc.createOffer();
-                const tunedSdp = preferRobustOpusSdp(offer.sdp);
-                const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
-                await pc.setLocalDescription(tunedOffer);
-                ws.send(
-                  JSON.stringify({
-                    type: 'webrtc-signal',
-                    roomId: ROOM_ID,
-                    targetPeerId: p.peerId,
-                    signal: { sdp: tunedOffer },
-                  })
-                );
-              }
+              await Promise.all(
+                existing.map(async (p) => {
+                  try {
+                    const pc = createPeerConnection(p.peerId);
+                    const offer = await pc.createOffer();
+                    const tunedSdp = preferRobustOpusSdp(offer.sdp);
+                    const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
+                    await pc.setLocalDescription(tunedOffer);
+                    ws.send(
+                      JSON.stringify({
+                        type: 'webrtc-signal',
+                        roomId: ROOM_ID,
+                        targetPeerId: p.peerId,
+                        signal: { sdp: tunedOffer },
+                      })
+                    );
+                  } catch {}
+                })
+              );
             } else if (data.type === 'peer-joined' && data.peer) {
               if (typeof data.clientCount === 'number') setServerClientCount(data.clientCount);
               if (data.broadcastMode && !liveKitRoomRef.current) setBroadcastMode(data.broadcastMode);
@@ -1806,7 +1837,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
     const timer = window.setTimeout(() => {
       setWsRelayActive(true);
-    }, 1800);
+    }, 1100);
     return () => clearTimeout(timer);
   }, [remotePeers, liveKitActive]);
 
@@ -1852,7 +1883,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           } else {
             const nextStalls = prev.stalledChecks + 1;
             inboundAudioBytesRef.current.set(peer.peerId, { bytes: inboundAudioBytes, stalledChecks: nextStalls });
-            if (peer.isMicOn && (inboundAudioBytes === 0 || nextStalls >= 2)) {
+            if (peer.isMicOn && (inboundAudioBytes === 0 || nextStalls >= 1)) {
               webrtcAudioFlowingRef.current.set(peer.peerId, false);
               if (wsRef.current?.readyState === WebSocket.OPEN) {
                 wsRef.current.send(
@@ -1897,8 +1928,8 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       }
     };
 
-    const initialTimer = window.setTimeout(inspectMediaStats, 1200);
-    const intervalTimer = window.setInterval(inspectMediaStats, 2500);
+    const initialTimer = window.setTimeout(inspectMediaStats, 700);
+    const intervalTimer = window.setInterval(inspectMediaStats, 1500);
 
     return () => {
       clearTimeout(initialTimer);

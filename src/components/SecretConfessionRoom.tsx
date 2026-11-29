@@ -2,7 +2,14 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Shield, Lock, Video, VideoOff, Mic, MicOff, PhoneOff, Check, Sparkles, KeyRound, Flame, Volume2, RefreshCw, Maximize2, Minimize2, Sun, Moon, Eye } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { UserProfile, ConfessionBooking } from '../types';
-import { fetchWebRTCConfig, fetchLiveKitToken, verifySecretRoomPasscode, getRealtimeWsUrl } from '../services/api';
+import {
+  DEFAULT_FAST_RTC_CONFIG,
+  fetchLiveKitToken,
+  fetchWebRTCConfig,
+  getCachedWebRTCConfig,
+  getRealtimeWsUrl,
+  verifySecretRoomPasscode,
+} from '../services/api';
 import { playChurchBell, speakBlessingPrayer } from '../utils/audio';
 import { WsMediaAudioPlayer, WsMediaSender } from '../utils/wsMediaRelay';
 import {
@@ -269,15 +276,16 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       const stream = streamRef.current;
       if (stream && stream.getTracks().length > 0) {
         stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-        if (stream.getVideoTracks().length === 0) {
-          pc.addTransceiver('video', { direction: 'recvonly' });
-        }
         if (stream.getAudioTracks().length === 0) {
-          pc.addTransceiver('audio', { direction: 'recvonly' });
+          pc.addTransceiver('audio', { direction: 'sendrecv' });
+        }
+        if (stream.getVideoTracks().length === 0) {
+          pc.addTransceiver('video', { direction: 'sendrecv' });
         }
       } else {
-        pc.addTransceiver('video', { direction: 'recvonly' });
-        pc.addTransceiver('audio', { direction: 'recvonly' });
+        // Pre-allocate sendrecv transceivers so ICE/SDP connects immediately before camera/mic resolves
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
+        pc.addTransceiver('video', { direction: 'sendrecv' });
       }
 
       const syncSecretRemoteTrack = (track: MediaStreamTrack) => {
@@ -370,15 +378,10 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       let reconnectTimer: number | null = null;
       let keepaliveTimer: number | null = null;
 
-      // Launch ICE/SFU config, LiveKit SDK/token, Camera+Mic, and Signaling WebSocket IN PARALLEL!
-      const rtcConfigPromise = fetchWebRTCConfig();
-      const lkImportPromise = import('livekit-client');
-      const lkTokenPromise = fetchLiveKitToken(
-        roomId,
-        selfPeerIdRef.current,
-        user.baptismalName || user.fullName || 'ተሳታፊ',
-        true
-      ).catch(() => ({ sfuConfigured: false } as { sfuConfigured: boolean; url?: string; token?: string }));
+      // Launch ICE/SFU config, Camera+Mic, and Signaling WebSocket IN PARALLEL!
+      const cachedExt = getCachedWebRTCConfig();
+      const rtcConfigPromise = cachedExt ? Promise.resolve(cachedExt) : fetchWebRTCConfig();
+      let lkImportPromise: Promise<typeof import('livekit-client')> | null = null;
 
       const publishSecretStreamToLiveKit = async (lkRoom: any, Track: any, mediaStream: MediaStream) => {
         await Promise.all(
@@ -500,24 +503,31 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
 
           if (liveKitRoomRef.current) {
             try {
-              const { Track } = await lkImportPromise;
+              const { Track } = await (lkImportPromise || import('livekit-client'));
               await publishSecretStreamToLiveKit(liveKitRoomRef.current, Track, stream);
             } catch {}
           } else if (pcRef.current) {
+            let needsRenegotiation = false;
             for (const track of stream.getTracks()) {
               const matching = pcRef.current.getTransceivers().find(
                 (tr) => tr.sender?.track?.kind === track.kind || tr.receiver?.track?.kind === track.kind
               );
               if (matching) {
                 try {
-                  matching.direction = 'sendrecv';
+                  if (matching.direction !== 'sendrecv') {
+                    matching.direction = 'sendrecv';
+                    needsRenegotiation = true;
+                  }
                   await matching.sender.replaceTrack(track);
-                } catch {}
+                } catch {
+                  needsRenegotiation = true;
+                }
               } else {
                 pcRef.current.addTrack(track, stream);
+                needsRenegotiation = true;
               }
             }
-            if (pcRef.current.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
+            if (needsRenegotiation && pcRef.current.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
               try {
                 const offer = await pcRef.current.createOffer();
                 const tunedSdp = preferRobustOpusSdp(offer.sdp);
@@ -560,13 +570,21 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       // Primary Transport: Connect via LiveKit SFU in parallel when configured on server
       const sfuConnectPromise = (async (): Promise<boolean> => {
         try {
-          const [rtcConfig, lkData, lkSdk] = await Promise.all([
-            rtcConfigPromise,
-            lkTokenPromise,
+          const rtcConfig = await rtcConfigPromise;
+          if (isCancelled || !rtcConfig.sfuConfigured) {
+            return false;
+          }
+          lkImportPromise = import('livekit-client');
+          const [lkData, lkSdk] = await Promise.all([
+            fetchLiveKitToken(
+              roomId,
+              selfPeerIdRef.current,
+              user.baptismalName || user.fullName || 'ተሳታፊ',
+              true
+            ).catch(() => ({ sfuConfigured: false } as { sfuConfigured: boolean; url?: string; token?: string })),
             lkImportPromise,
           ]);
-          if (isCancelled) return false;
-          if (!rtcConfig.sfuConfigured || !lkData.sfuConfigured || !lkData.url || !lkData.token) {
+          if (isCancelled || !lkData.sfuConfigured || !lkData.url || !lkData.token) {
             return false;
           }
 
@@ -732,7 +750,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           setWsConnected(false);
           if (keepaliveTimer) clearInterval(keepaliveTimer);
           if (!isCancelled) {
-            reconnectTimer = window.setTimeout(connectSecretWs, 2500);
+            reconnectTimer = window.setTimeout(connectSecretWs, 800);
           }
         };
 
@@ -776,8 +794,13 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
             if (data.type === 'room-state' && Array.isArray(data.existingPeers) && data.existingPeers.length > 0) {
               const sfuActive = await sfuConnectPromise;
               if (sfuActive || liveKitRoomRef.current) return;
-              const rtcConfig = await rtcConfigPromise;
-              await mediaPromise.catch(() => null);
+              // Never wait on camera/mic getUserMedia: exchange SDP & ICE immediately!
+              const rtcConfig = await Promise.race([
+                rtcConfigPromise,
+                new Promise<typeof DEFAULT_FAST_RTC_CONFIG>((r) =>
+                  setTimeout(() => r(DEFAULT_FAST_RTC_CONFIG), 200)
+                ),
+              ]);
               const target = data.existingPeers[0];
               if (target.peerId === selfPeerIdRef.current) return;
               remotePeerIdRef.current = target.peerId;
@@ -814,8 +837,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
             } else if (data.type === 'webrtc-signal' && data.signal) {
               const sfuActive = await sfuConnectPromise;
               if (sfuActive || liveKitRoomRef.current) return;
-              const rtcConfig = await rtcConfigPromise;
-              await mediaPromise.catch(() => null);
+              const rtcConfig = await Promise.race([
+                rtcConfigPromise,
+                new Promise<typeof DEFAULT_FAST_RTC_CONFIG>((r) =>
+                  setTimeout(() => r(DEFAULT_FAST_RTC_CONFIG), 200)
+                ),
+              ]);
               if (data.senderPeerId === selfPeerIdRef.current) return;
               if (data.senderPeerId) {
                 remotePeerIdRef.current = data.senderPeerId;
@@ -955,7 +982,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
     }
     const timer = window.setTimeout(() => {
       setWsRelayActive(true);
-    }, 1800);
+    }, 1100);
     return () => clearTimeout(timer);
   }, [isAuthenticated, wsConnected, iceState, liveKitActive]);
 
@@ -1019,7 +1046,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           } else {
             const nextStalls = prev.stalledChecks + 1;
             inboundAudioStatsRef.current = { bytes: inboundAudioBytes, stalledChecks: nextStalls };
-            if ((inboundAudioBytes === 0 || nextStalls >= 2) && wsRef.current?.readyState === WebSocket.OPEN && remotePeerIdRef.current) {
+            if ((inboundAudioBytes === 0 || nextStalls >= 1) && wsRef.current?.readyState === WebSocket.OPEN && remotePeerIdRef.current) {
               webrtcAudioFlowingRef.current = false;
               wsRef.current.send(
                 JSON.stringify({
@@ -1062,8 +1089,8 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       }
     };
 
-    const initialStatsTimer = window.setTimeout(checkMediaStats, 1200);
-    const intervalStatsTimer = window.setInterval(checkMediaStats, 2500);
+    const initialStatsTimer = window.setTimeout(checkMediaStats, 700);
+    const intervalStatsTimer = window.setInterval(checkMediaStats, 1500);
 
     return () => {
       clearInterval(healthCheck);

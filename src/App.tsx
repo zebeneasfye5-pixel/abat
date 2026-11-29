@@ -178,12 +178,12 @@ export default function App() {
 
     fetchCommunityEngagement().then(setEngagement).catch(() => {});
 
-    // Preload video/audio modules & ICE/SFU config silently after initial render for instant room opening
+    // Preload video/audio modules & ICE/SFU config silently right after initial render for instant room opening
     const prewarmTimer = window.setTimeout(() => {
       prewarmMediaConnection();
       import('./components/AssemblyHall').catch(() => {});
       import('./components/SecretConfessionRoom').catch(() => {});
-    }, 600);
+    }, 150);
 
     return () => {
       clearTimeout(prewarmTimer);

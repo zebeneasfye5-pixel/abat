@@ -549,6 +549,22 @@ export interface ExtendedRTCConfig extends RTCConfiguration {
 let cachedRtcConfig: { value: ExtendedRTCConfig; expiresAt: number } | null = null;
 let inflightRtcConfig: Promise<ExtendedRTCConfig> | null = null;
 
+export const DEFAULT_FAST_RTC_CONFIG: ExtendedRTCConfig = {
+  iceServers: [
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+  ],
+  sfuConfigured: false,
+  livekitUrl: null,
+};
+
+export function getCachedWebRTCConfig(): ExtendedRTCConfig | null {
+  if (cachedRtcConfig && cachedRtcConfig.expiresAt > Date.now()) {
+    return cachedRtcConfig.value;
+  }
+  return null;
+}
+
 export async function fetchWebRTCConfig(): Promise<ExtendedRTCConfig> {
   if (cachedRtcConfig && cachedRtcConfig.expiresAt > Date.now()) {
     return cachedRtcConfig.value;
@@ -563,27 +579,18 @@ export async function fetchWebRTCConfig(): Promise<ExtendedRTCConfig> {
         iceServers: RTCIceServer[];
         sfuConfigured?: boolean;
         livekitUrl?: string | null;
-      }>('/api/webrtc-config', {}, 10000);
+      }>('/api/webrtc-config', {}, 4000);
       if (Array.isArray(data.iceServers)) {
         const result: ExtendedRTCConfig = {
           iceServers: data.iceServers,
           sfuConfigured: Boolean(data.sfuConfigured),
           livekitUrl: data.livekitUrl || null,
         };
-        cachedRtcConfig = { value: result, expiresAt: Date.now() + 60_000 };
+        cachedRtcConfig = { value: result, expiresAt: Date.now() + 120_000 };
         return result;
       }
     } catch {}
-    return {
-      iceServers: [
-        { urls: 'stun:stun.cloudflare.com:3478' },
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-      ],
-      sfuConfigured: false,
-      livekitUrl: null,
-    };
+    return DEFAULT_FAST_RTC_CONFIG;
   })().finally(() => {
     inflightRtcConfig = null;
   });
@@ -592,8 +599,13 @@ export async function fetchWebRTCConfig(): Promise<ExtendedRTCConfig> {
 }
 
 export function prewarmMediaConnection(): void {
-  fetchWebRTCConfig().catch(() => {});
-  import('livekit-client').catch(() => {});
+  fetchWebRTCConfig()
+    .then((cfg) => {
+      if (cfg.sfuConfigured) {
+        import('livekit-client').catch(() => {});
+      }
+    })
+    .catch(() => {});
 }
 
 export async function fetchLiveKitToken(

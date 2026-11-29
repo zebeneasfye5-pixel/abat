@@ -183,7 +183,6 @@ export class WsMediaAudioPlayer {
     if (!ctx) return;
     if (ctx.state === 'suspended') {
       ctx.resume().then(() => this.onBlockedChange?.(false)).catch(() => this.onBlockedChange?.(true));
-      return;
     }
 
     try {
@@ -288,6 +287,7 @@ export class WsMediaSender {
     }, 150);
 
     this.ensureAudioCapture();
+    this.maybeSendVideoFrame();
   }
 
   resumeAudio() {

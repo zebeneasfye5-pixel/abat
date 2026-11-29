@@ -14,8 +14,9 @@ import {
   X,
   RotateCcw,
 } from 'lucide-react';
-import { streamOrthodoxSearch, streamSpiritualCounsel } from '../services/api';
+import { GeminiChatTurn, streamOrthodoxSearch, streamSpiritualCounsel } from '../services/api';
 import { UserProfile } from '../types';
+import { annotateGeezNumerals } from '../utils/geezNumerals';
 
 interface SpiritualAIAdvisorProps {
   user: UserProfile;
@@ -65,17 +66,20 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sharedKey, setSharedKey] = useState<string | null>(null);
 
-  // Fast Orthodox Universal Search (Auto-Search defaults off so partial keystrokes don't exhaust Free Tier daily quota)
+  // Fast Orthodox Universal Search with Multi-Turn Follow-up Memory
   const [scriptureQuery, setScriptureQuery] = useState('');
   const [searchCategory, setSearchCategory] = useState(SEARCH_CATEGORIES[0]);
   const [autoSearchEnabled, setAutoSearchEnabled] = useState(false);
-  const [scriptureResult, setScriptureResult] = useState<string | null>(null);
+  const [searchMessages, setSearchMessages] = useState<
+    Array<{ role: 'user' | 'model'; text: string; isError?: boolean; retryQuestion?: string }>
+  >([]);
   const [scriptureLoading, setScriptureLoading] = useState(false);
 
   const chatAbortRef = useRef<AbortController | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchLocalCacheRef = useRef<Map<string, string>>(new Map());
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const searchBottomRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -96,9 +100,21 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
     'መዝሙረ ዳዊት 51',
   ];
 
+  const followUpPrompts = [
+    'ተጨማሪ ማብራሪያ ስጠኝ',
+    'የመጽሐፍ ቅዱስ ማስረጃውን ጥቀስልኝ',
+    'በቀላል አማርኛ አስረዳኝ',
+  ];
+
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [conversation]);
+
+  useEffect(() => {
+    if (searchMessages.length > 0) {
+      searchBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [searchMessages]);
 
   const handleAsk = async (userQuestion?: string) => {
     const q = (userQuestion ?? prompt).trim();
@@ -108,7 +124,23 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
     const controller = new AbortController();
     chatAbortRef.current = controller;
 
-    setConversation((prev) => [...prev, { role: 'user', text: q }, { role: 'priest_ai', text: '', retryQuestion: q }]);
+    const isRetryingLastError =
+      Boolean(userQuestion) &&
+      conversation.length >= 2 &&
+      Boolean(conversation[conversation.length - 1]?.isError) &&
+      conversation[conversation.length - 1]?.retryQuestion === q;
+
+    const baseConversation = isRetryingLastError ? conversation.slice(0, -2) : conversation;
+
+    const history: GeminiChatTurn[] = baseConversation
+      .slice(1)
+      .filter((m) => m.text.trim() && !m.isError)
+      .map((m) => ({
+        role: m.role === 'user' ? 'user' : 'model',
+        text: m.text,
+      }));
+
+    setConversation([...baseConversation, { role: 'user', text: q }, { role: 'priest_ai', text: '', retryQuestion: q }]);
     if (!userQuestion) setPrompt('');
     setLoading(true);
 
@@ -126,7 +158,8 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
             return copy;
           });
         },
-        controller.signal
+        controller.signal,
+        history
       );
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
@@ -147,58 +180,110 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
     }
   };
 
-  const executeOrthodoxSearch = async (queryText: string, cat = searchCategory) => {
+  const executeOrthodoxSearch = async (
+    queryText: string,
+    cat = searchCategory,
+    options?: { resetThread?: boolean; keepInput?: boolean }
+  ) => {
     const clean = queryText.trim();
     if (clean.length < 2) return;
 
+    const isRetryingLastError =
+      !options?.resetThread &&
+      searchMessages.length >= 2 &&
+      Boolean(searchMessages[searchMessages.length - 1]?.isError) &&
+      searchMessages[searchMessages.length - 1]?.retryQuestion === clean;
+
+    const baseMessages = options?.resetThread
+      ? []
+      : isRetryingLastError
+      ? searchMessages.slice(0, -2)
+      : searchMessages;
+    const history: GeminiChatTurn[] = baseMessages
+      .filter((m) => m.text.trim() && !m.isError)
+      .map((m) => ({ role: m.role, text: m.text }));
+
     const localKey = `${cat}:${clean.toLowerCase()}`;
-    const cached = searchLocalCacheRef.current.get(localKey);
-    if (cached) {
-      setScriptureResult(cached);
-      return;
+    if (history.length === 0) {
+      const cached = searchLocalCacheRef.current.get(localKey);
+      if (cached) {
+        setSearchMessages([
+          { role: 'user', text: clean },
+          { role: 'model', text: cached },
+        ]);
+        if (!options?.keepInput) setScriptureQuery('');
+        return;
+      }
     }
 
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
 
+    if (!options?.keepInput) {
+      setScriptureQuery('');
+    }
     setScriptureLoading(true);
-    setScriptureResult('');
+    setSearchMessages([
+      ...baseMessages,
+      { role: 'user', text: clean },
+      { role: 'model', text: '', retryQuestion: clean },
+    ]);
+
     let finalAccumulated = '';
     try {
       finalAccumulated = await streamOrthodoxSearch(
         clean,
         cat,
         (accumulated) => {
-          setScriptureResult(accumulated);
+          setSearchMessages((prev) => {
+            const copy = [...prev];
+            if (copy.length > 0 && copy[copy.length - 1].role === 'model') {
+              copy[copy.length - 1] = { role: 'model', text: accumulated };
+            }
+            return copy;
+          });
         },
-        controller.signal
+        controller.signal,
+        history
       );
-      if (finalAccumulated && !finalAccumulated.startsWith('⚠️')) {
+      if (history.length === 0 && finalAccumulated && !finalAccumulated.startsWith('⚠️')) {
         searchLocalCacheRef.current.set(localKey, finalAccumulated);
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
-      setScriptureResult(`⚠️ ${err?.message || 'መረጃውን ከኤአይ ማምጣት አልተቻለም።'}`);
+      setSearchMessages((prev) => {
+        const copy = [...prev];
+        if (copy.length > 0 && copy[copy.length - 1].role === 'model') {
+          copy[copy.length - 1] = {
+            role: 'model',
+            text: `⚠️ ${err?.message || 'መረጃውን ከኤአይ ማምጣት አልተቻለም።'}`,
+            isError: true,
+            retryQuestion: clean,
+          };
+        }
+        return copy;
+      });
     } finally {
       setScriptureLoading(false);
     }
   };
 
-  // Optional Automatic Debounced Search (uses 1500ms pause & >=5 chars to conserve API quota)
+  // Optional Automatic Debounced Search (only for fresh initial search so follow-ups don't fire mid-typing)
   useEffect(() => {
-    if (!autoSearchEnabled) return;
+    if (!autoSearchEnabled || searchMessages.length > 0) return;
     const trimmed = scriptureQuery.trim();
     if (trimmed.length < 5) return;
     const timer = setTimeout(() => {
-      executeOrthodoxSearch(trimmed, searchCategory);
+      executeOrthodoxSearch(trimmed, searchCategory, { keepInput: true });
     }, 1500);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scriptureQuery, searchCategory, autoSearchEnabled]);
+  }, [scriptureQuery, searchCategory, autoSearchEnabled, searchMessages.length]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (scriptureLoading) return;
     executeOrthodoxSearch(scriptureQuery, searchCategory);
   };
 
@@ -245,7 +330,12 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   const handleDownloadFullChat = () => {
     const transcript = conversation
       .filter((m) => m.text.trim())
-      .map((m) => `[${m.role === 'user' ? user.baptismalName || 'ጠያቂ' : 'ቀሲስ ሄኖክ AI'}]\n${m.text}`)
+      .map(
+        (m) =>
+          `[${m.role === 'user' ? user.baptismalName || 'ጠያቂ' : 'ቀሲስ ሄኖክ AI'}]\n${
+            m.role === 'priest_ai' ? annotateGeezNumerals(m.text) : m.text
+          }`
+      )
       .join('\n\n------------------------------\n\n');
     downloadAsTextFile('የኤአይ መንፈሳዊ ውይይት ማህደር', transcript);
   };
@@ -256,11 +346,25 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   };
 
   const handleClearSearch = () => {
+    setScriptureQuery('');
+    searchInputRef.current?.focus();
+  };
+
+  const handleResetSearchThread = () => {
     searchAbortRef.current?.abort();
     setScriptureQuery('');
-    setScriptureResult(null);
+    setSearchMessages([]);
     setScriptureLoading(false);
     searchInputRef.current?.focus();
+  };
+
+  const handleDownloadSearchThread = () => {
+    const transcript = searchMessages
+      .filter((m) => m.text.trim())
+      .map((m) => `[${m.role === 'user' ? 'ጥያቄ' : 'የኦርቶዶክስ እውቀት ማህደር'}]\n${annotateGeezNumerals(m.text)}`)
+      .join('\n\n------------------------------\n\n');
+    const firstTopic = searchMessages[0]?.text || 'የኦርቶዶክስ እውቀት';
+    downloadAsTextFile(firstTopic, transcript);
   };
 
   const handleClearConversation = () => {
@@ -354,7 +458,9 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                   }`}
                 >
                   {msg.text ? (
-                    <p className="whitespace-pre-wrap font-semibold">{msg.text}</p>
+                    <p className="whitespace-pre-wrap font-semibold">
+                      {msg.role === 'priest_ai' ? annotateGeezNumerals(msg.text) : msg.text}
+                    </p>
                   ) : (
                     <div className="flex items-center gap-2 text-xs text-amber-300 font-bold">
                       <Sparkles className="w-4 h-4 animate-spin text-amber-400" />
@@ -387,7 +493,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                         <span>{isSpeaking ? 'አቁም' : 'አድምጥ'}</span>
                       </button>
                       <button
-                        onClick={() => handleCopy(msg.text, `chat-${idx}`)}
+                        onClick={() => handleCopy(annotateGeezNumerals(msg.text), `chat-${idx}`)}
                         className="px-2 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 hover:text-amber-200 flex items-center gap-1 transition font-bold"
                       >
                         {copiedKey === `chat-${idx}` ? (
@@ -398,14 +504,20 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                         <span>{copiedKey === `chat-${idx}` ? 'ተቀድቷል' : 'ቅዳ'}</span>
                       </button>
                       <button
-                        onClick={() => handleShare('የቀሲስ ሄኖክ የኦርቶዶክስ ትምህርት', msg.text, `share-chat-${idx}`)}
+                        onClick={() =>
+                          handleShare(
+                            'የቀሲስ ሄኖክ የኦርቶዶክስ ትምህርት',
+                            annotateGeezNumerals(msg.text),
+                            `share-chat-${idx}`
+                          )
+                        }
                         className="px-2 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 hover:text-amber-200 flex items-center gap-1 transition font-bold"
                       >
                         <Share2 className="w-3.5 h-3.5 text-sky-400" />
                         <span>{sharedKey === `share-chat-${idx}` ? 'ሼር ተደርጓል' : 'ሼር'}</span>
                       </button>
                       <button
-                        onClick={() => downloadAsTextFile(topic, msg.text)}
+                        onClick={() => downloadAsTextFile(topic, annotateGeezNumerals(msg.text))}
                         className="px-2 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 hover:text-emerald-300 flex items-center gap-1 transition font-bold"
                       >
                         <Download className="w-3.5 h-3.5 text-emerald-400" />
@@ -497,7 +609,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
             </div>
 
             <p className="text-xs text-stone-300 font-semibold">
-              መጽሐፍ ቅዱስ፣ አዕማደ ምሥጢር፣ ፍትሐ ነገሥት፣ ገድለ ቅዱሳን፣ ቅዳሴ፣ በዓላትና አጽዋማት — ሲጽፉ በቀጥታ ይፈልጋል!
+              መጽሐፍ ቅዱስ፣ አዕማደ ምሥጢር፣ ፍትሐ ነገሥት፣ ገድለ ቅዱሳን፣ ቅዳሴ፣ በዓላትና አጽዋማት — መጀመሪያ ከፈለጉ በኋላ የቀደመውን መልስ ሳይረሳ ተጨማሪ ጥያቄ መጠየቅ ይችላሉ!
             </p>
 
             {/* Category Selector */}
@@ -521,7 +633,11 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                   type="text"
                   value={scriptureQuery}
                   onChange={(e) => setScriptureQuery(e.target.value)}
-                  placeholder="ቃል ወይም ርዕስ ይጻፉ (ምሳሌ፡ ሥላሴ፣ ጥምቀት፣ ኪዳነ ምሕረት...)"
+                  placeholder={
+                    searchMessages.length > 0
+                      ? 'ተጨማሪ ጥያቄ ይጠይቁ (የመጀመሪያውን ጥያቄና መልስ ሳይረሳ)...'
+                      : 'ቃል ወይም ርዕስ ይጻፉ (ምሳሌ፡ ሥላሴ፣ ጥምቀት፣ ኪዳነ ምሕረት...)'
+                  }
                   className="w-full bg-stone-950 border border-stone-700 rounded-xl pl-9 pr-20 py-2.5 text-sm text-stone-100 placeholder-stone-500 focus:outline-none focus:border-amber-500"
                 />
                 {scriptureQuery.length > 0 && (
@@ -529,7 +645,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                     type="button"
                     onClick={handleClearSearch}
                     className="absolute right-1.5 px-2 py-1 rounded-lg bg-stone-900 hover:bg-red-950 border border-stone-700 hover:border-red-500 text-amber-200 hover:text-red-200 text-xs font-extrabold flex items-center gap-1 transition"
-                    title="የፍለጋ ጽሑፉን አጽዳ (Clear)"
+                    title="የተጻፈውን አጽዳ (Clear)"
                   >
                     <X className="w-3.5 h-3.5" />
                     <span>አጽዳ</span>
@@ -541,20 +657,17 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                 disabled={scriptureLoading || !scriptureQuery.trim()}
                 className="px-4 py-2.5 rounded-xl bg-amber-700 hover:bg-amber-600 border border-amber-500 text-stone-950 text-xs font-extrabold disabled:opacity-50 transition shrink-0"
               >
-                ፈልግ
+                {searchMessages.length > 0 ? 'ተጨማሪ ጠይቅ' : 'ፈልግ'}
               </button>
             </form>
 
-            {/* Quick Tap Topics */}
+            {/* Quick Tap Topics (starts a fresh topic search) */}
             <div className="flex flex-wrap gap-1.5">
               {quickSearchTopics.map((qt) => (
                 <button
                   key={qt}
                   type="button"
-                  onClick={() => {
-                    setScriptureQuery(qt);
-                    executeOrthodoxSearch(qt, searchCategory);
-                  }}
+                  onClick={() => executeOrthodoxSearch(qt, searchCategory, { resetThread: true })}
                   className="px-2.5 py-1 rounded-lg bg-stone-950 hover:bg-amber-950/60 border border-stone-800 hover:border-amber-600/50 text-[11px] text-amber-200 font-bold transition"
                 >
                   {qt}
@@ -562,62 +675,117 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
               ))}
             </div>
 
-            {/* Live Streaming Search Output + Share & Download */}
-            {scriptureResult !== null ? (
+            {/* Live Contextual Multi-Turn Search Thread */}
+            {searchMessages.length > 0 ? (
               <div className="space-y-2.5">
-                <div className="p-4 rounded-xl bg-stone-950 border border-stone-800 text-sm text-stone-100 whitespace-pre-wrap leading-relaxed max-h-[340px] overflow-y-auto font-semibold">
-                  {scriptureResult || (
-                    <span className="text-amber-300 animate-pulse text-xs">
-                      ከኦርቶዶክስ እውቀት ማህደር በፍጥነት በማምጣት ላይ...
-                    </span>
-                  )}
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-amber-950/40 border border-amber-800/40 text-[11px]">
+                  <span className="text-amber-200 font-bold">
+                    የቀድሞውን ጥያቄና መልስ ያስታውሳል — ተጨማሪ ጥያቄ መጠየቅ ይችላሉ
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleResetSearchThread}
+                    className="px-2.5 py-1 rounded-lg bg-stone-950 hover:bg-red-950/70 border border-stone-700 hover:border-red-600/60 text-stone-200 hover:text-red-200 font-extrabold inline-flex items-center gap-1 shrink-0 transition"
+                  >
+                    <RotateCcw className="w-3 h-3 text-amber-400" />
+                    <span>አዲስ ፍለጋ</span>
+                  </button>
                 </div>
 
-                {scriptureResult && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    {scriptureResult.startsWith('⚠️') && scriptureQuery.trim().length >= 2 && (
+                <div className="p-3.5 rounded-xl bg-stone-950 border border-stone-800 space-y-3 max-h-[380px] overflow-y-auto">
+                  {searchMessages.map((item, idx) =>
+                    item.role === 'user' ? (
+                      <div key={idx} className="flex justify-end">
+                        <div className="max-w-[90%] px-3.5 py-2 rounded-xl rounded-br-none bg-amber-950/80 border border-amber-700/60 text-xs sm:text-sm text-amber-100 font-bold">
+                          {item.text}
+                        </div>
+                      </div>
+                    ) : (
+                      <div key={idx} className="space-y-2">
+                        <div className="p-3 rounded-xl rounded-tl-none bg-stone-900/90 border border-stone-800 text-sm text-stone-100 whitespace-pre-wrap leading-relaxed font-semibold">
+                          {item.text ? (
+                            annotateGeezNumerals(item.text)
+                          ) : (
+                            <span className="text-amber-300 animate-pulse text-xs">
+                              ከኦርቶዶክስ እውቀት ማህደር በፍጥነት በማምጣት ላይ...
+                            </span>
+                          )}
+                        </div>
+
+                        {item.text && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            {item.isError && item.retryQuestion && (
+                              <button
+                                type="button"
+                                onClick={() => executeOrthodoxSearch(item.retryQuestion!, searchCategory)}
+                                disabled={scriptureLoading}
+                                className="py-1 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-stone-950 font-extrabold inline-flex items-center gap-1 transition"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>እንደገና ሞክር</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(annotateGeezNumerals(item.text), `search-copy-${idx}`)}
+                              className="py-1 px-2.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-stone-200 font-bold inline-flex items-center gap-1 transition"
+                            >
+                              {copiedKey === `search-copy-${idx}` ? (
+                                <Check className="w-3 h-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{copiedKey === `search-copy-${idx}` ? 'ተቀድቷል' : 'ቅዳ'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleShare(
+                                  `ኦርቶዶክሳዊ እውቀት`,
+                                  annotateGeezNumerals(item.text),
+                                  `search-share-${idx}`
+                                )
+                              }
+                              className="py-1 px-2.5 rounded-lg bg-sky-950/70 hover:bg-sky-900 border border-sky-700/60 text-sky-200 font-bold inline-flex items-center gap-1 transition"
+                            >
+                              <Share2 className="w-3 h-3" />
+                              <span>{sharedKey === `search-share-${idx}` ? 'ተጋርቷል!' : 'ሼር'}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  )}
+                  <div ref={searchBottomRef} />
+                </div>
+
+                {/* Quick Follow-Up Questions (preserves current context) */}
+                {!scriptureLoading && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {followUpPrompts.map((fp) => (
                       <button
+                        key={fp}
                         type="button"
-                        onClick={() => executeOrthodoxSearch(scriptureQuery, searchCategory)}
-                        disabled={scriptureLoading}
-                        className="py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-stone-950 font-extrabold inline-flex items-center justify-center gap-1.5 transition"
+                        onClick={() => executeOrthodoxSearch(fp, searchCategory)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-950/50 hover:bg-amber-900/70 border border-amber-700/50 text-[11px] text-amber-200 font-bold transition"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>እንደገና ሞክር</span>
+                        + {fp}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleShare(`ኦርቶዶክሳዊ እውቀት: ${scriptureQuery}`, scriptureResult, 'search-share')}
-                      className="flex-1 py-2 px-3 rounded-xl bg-sky-950/70 hover:bg-sky-900 border border-sky-700/60 text-sky-200 font-bold inline-flex items-center justify-center gap-1.5 transition"
-                    >
-                      <Share2 className="w-3.5 h-3.5" />
-                      <span>{sharedKey === 'search-share' ? 'ተጋርቷል!' : 'ሼር አድርግ'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => downloadAsTextFile(scriptureQuery || 'የኦርቶዶክስ እውቀት', scriptureResult)}
-                      className="flex-1 py-2 px-3 rounded-xl bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-200 font-bold inline-flex items-center justify-center gap-1.5 transition"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>ዳውንሎድ (.txt)</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(scriptureResult, 'search-copy')}
-                      className="py-2 px-3 rounded-xl bg-stone-950 hover:bg-stone-800 border border-stone-700 text-stone-200 font-bold inline-flex items-center gap-1.5 transition"
-                    >
-                      {copiedKey === 'search-copy' ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                      <span>{copiedKey === 'search-copy' ? 'ተቀድቷል' : 'ቅዳ'}</span>
-                    </button>
+                    ))}
                   </div>
                 )}
+
+                {/* Thread Download Bar */}
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={handleDownloadSearchThread}
+                    className="flex-1 py-2 px-3 rounded-xl bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-200 font-bold inline-flex items-center justify-center gap-1.5 transition"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>ሙሉውን ማብራሪያ ዳውንሎድ (.txt)</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="p-3.5 rounded-xl bg-stone-950/70 border border-stone-800 text-xs text-stone-300 space-y-2">

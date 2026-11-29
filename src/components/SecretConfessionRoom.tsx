@@ -1928,7 +1928,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           {activeStep === 1 && (
             <div className="space-y-3 animate-fade-in">
               <div className="p-3.5 rounded-xl bg-stone-950/80 border border-stone-800 text-xs space-y-2">
-                <p className="font-semibold text-amber-300">ደረጃ ፩፡ የንስሐ መጀመሪያ ጸሎት</p>
+                <p className="font-semibold text-amber-300">ደረጃ ፩ (1)፡ የንስሐ መጀመሪያ ጸሎት</p>
                 <p className="text-stone-300 leading-relaxed font-serif">
                   "አቤቱ አምላኬ ሆይ፥ በሰማይና በምድር ፊት በደልሁ፤ በፊትህም ክፉ ሥራን አደረግሁ። እንደ ምሕረትህ ብዛት ይቅር በለኝ፤ በደሌንም አታስብብኝ። 
                   በካህኑ በቀሲስ ሄኖክ ፊት ኃጢአቴን እናዘዛለሁ፤ ይቅርታህን እሻለሁ።"
@@ -1938,7 +1938,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 onClick={() => setActiveStep(2)}
                 className="w-full py-2.5 rounded-xl bg-amber-900/60 hover:bg-amber-900 border border-amber-600/50 text-amber-200 text-xs font-semibold transition"
               >
-                ወደ መናዘዝ ሂድ (ደረጃ ፪) →
+                ወደ መናዘዝ ሂድ — ደረጃ ፪ (2) →
               </button>
             </div>
           )}
@@ -1947,7 +1947,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           {activeStep === 2 && (
             <div className="space-y-3 animate-fade-in flex-1 flex flex-col">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-amber-300">ደረጃ ፪፡ ኃጢአትን መናዘዝ</span>
+                <span className="font-semibold text-amber-300">ደረጃ ፪ (2)፡ ኃጢአትን መናዘዝ</span>
                 <span className="text-[10px] text-red-400">ሳይቀመጥ የሚቃጠል</span>
               </div>
               <textarea
@@ -1970,7 +1970,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                   onClick={() => setActiveStep(3)}
                   className="flex-1 py-2 rounded-xl bg-amber-900/60 hover:bg-amber-900 border border-amber-600 text-amber-200 text-xs transition"
                 >
-                  ቀኖና ተቀበል (ደረጃ ፫) →
+                  ቀኖና ተቀበል — ደረጃ ፫ (3) →
                 </button>
               </div>
             </div>
@@ -1980,7 +1980,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           {activeStep === 3 && (
             <div className="space-y-3 animate-fade-in">
               <div className="p-3.5 rounded-xl bg-stone-950/80 border border-stone-800 text-xs space-y-2">
-                <p className="font-semibold text-amber-300">ደረጃ ፫፡ ከአባታችን የተሰጠ ቀኖና</p>
+                <p className="font-semibold text-amber-300">ደረጃ ፫ (3)፡ ከአባታችን የተሰጠ ቀኖና</p>
                 <div className="p-2.5 rounded-lg bg-stone-900 border border-amber-900/40 text-amber-200 font-medium">
                   {penancePrescription}
                 </div>
@@ -1996,7 +1996,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 onClick={() => setActiveStep(4)}
                 className="w-full py-2.5 rounded-xl bg-amber-900/60 hover:bg-amber-900 border border-amber-600/50 text-amber-200 text-xs font-semibold transition"
               >
-                ወደ ፍትሐትና ቡራኬ ሂድ (ደረጃ ፬) →
+                ወደ ፍትሐትና ቡራኬ ሂድ — ደረጃ ፬ (4) →
               </button>
             </div>
           )}
@@ -2008,7 +2008,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 <Sparkles className="w-7 h-7" />
               </div>
               <div>
-                <h4 className="text-base font-heading font-bold text-amber-200">ደረጃ ፬፡ የፍትሐት ጸሎትና የመስቀል ቡራኬ</h4>
+                <h4 className="text-base font-heading font-bold text-amber-200">ደረጃ ፬ (4)፡ የፍትሐት ጸሎትና የመስቀል ቡራኬ</h4>
               </div>
 
               <button

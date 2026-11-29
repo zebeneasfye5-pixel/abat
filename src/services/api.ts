@@ -430,16 +430,22 @@ async function readSseStream(
   }
 }
 
+export interface GeminiChatTurn {
+  role: 'user' | 'model';
+  text: string;
+}
+
 export async function streamSpiritualCounsel(
   prompt: string,
   topic: string,
   baptismalName: string | undefined,
   onChunk: (accumulatedText: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  history?: GeminiChatTurn[]
 ): Promise<string> {
   return readSseStream(
     '/api/gemini/spiritual-counsel-stream',
-    { prompt, topic, baptismalName },
+    { prompt, topic, baptismalName, history },
     onChunk,
     signal
   );
@@ -449,36 +455,46 @@ export async function streamOrthodoxSearch(
   query: string,
   category: string,
   onChunk: (accumulatedText: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  history?: GeminiChatTurn[]
 ): Promise<string> {
   return readSseStream(
     '/api/gemini/scripture-search-stream',
-    { query, category },
+    { query, category, history },
     onChunk,
     signal
   );
 }
 
-export async function askSpiritualCounsel(prompt: string, topic?: string, baptismalName?: string): Promise<string> {
+export async function askSpiritualCounsel(
+  prompt: string,
+  topic?: string,
+  baptismalName?: string,
+  history?: GeminiChatTurn[]
+): Promise<string> {
   const data = await safeFetchJson<{ reply: string }>(
     '/api/gemini/spiritual-counsel',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, topic, baptismalName }),
+      body: JSON.stringify({ prompt, topic, baptismalName, history }),
     },
     35000
   );
   return data.reply;
 }
 
-export async function searchScripture(query: string, category?: string): Promise<string> {
+export async function searchScripture(
+  query: string,
+  category?: string,
+  history?: GeminiChatTurn[]
+): Promise<string> {
   const data = await safeFetchJson<{ result: string }>(
     '/api/gemini/scripture-search',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, category }),
+      body: JSON.stringify({ query, category, history }),
     },
     35000
   );

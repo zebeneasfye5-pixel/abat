@@ -601,6 +601,7 @@ const ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION = `
 መመሪያዎች፡-
 - ሁልጊዜ በግልጽ፣ በጥልቅ፣ በትህትና እና በተደራጀ የአማርኛ አጻጻፍ መልስ ስጥ።
 - አላስፈላጊ ረጅም መግቢያ ሳትዘረጋ በቀጥታ ዋናውን ትምህርት፣ ማስረጃ (ጥቅስ/አበው/ቀኖና) እና ተግባራዊ መመሪያ አቅርብ።
+- የመጽሐፍ ቅዱስ ምዕራፍና ቁጥር፣ የመዝሙር ወይም የማንኛውም ክፍል ቁጥር በግዕዝ ቁጥር (ለምሳሌ ፩፣ ፭፣ ፶፩) ስትጠቅስ፣ የግዕዝ ቁጥር ማንበብ ለማይችሉ ሁሉ በቅንፍ ውስጥ ሁሉም ሰው በሚጠቀምበት መደበኛ ቁጥር አብረህ ግለጽ (ለምሳሌ፡ "ምዕራፍ ፭ (5)"፣ "መዝሙረ ዳዊት ፶፩:፲ (51:10)"፣ "፩ኛ (1ኛ) ቆሮንቶስ ምዕራፍ ፲፫ (13)")።
 `;
 
 const GEMINI_MODEL_CANDIDATES: Array<{ model: string }> = [
@@ -686,8 +687,47 @@ function buildGeminiConfig(systemInstruction: string) {
   return { systemInstruction };
 }
 
-async function generateWithGemini(prompt: string, systemInstruction: string, cacheKey?: string): Promise<string> {
-  if (cacheKey) {
+export interface ChatHistoryTurn {
+  role: 'user' | 'model';
+  text: string;
+}
+
+function normalizeGeminiHistory(rawHistory: unknown): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  if (!Array.isArray(rawHistory)) return [];
+  const cleaned: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+  for (const item of rawHistory.slice(-16)) {
+    if (!item || typeof item !== 'object') continue;
+    const rawRole = String((item as any).role || '').toLowerCase();
+    const role: 'user' | 'model' = rawRole === 'user' ? 'user' : 'model';
+    const text = typeof (item as any).text === 'string' ? (item as any).text.trim() : '';
+    if (!text || text.startsWith('⚠️')) continue;
+
+    // Gemini chat history expects valid role turns; merge consecutive identical roles
+    if (cleaned.length > 0 && cleaned[cleaned.length - 1].role === role) {
+      cleaned[cleaned.length - 1].parts[0].text += `\n\n${text}`;
+    } else {
+      cleaned.push({ role, parts: [{ text }] });
+    }
+  }
+
+  // Ensure history starts with a 'user' turn when non-empty
+  while (cleaned.length > 0 && cleaned[0].role !== 'user') {
+    cleaned.shift();
+  }
+  return cleaned;
+}
+
+async function generateWithGemini(
+  prompt: string,
+  systemInstruction: string,
+  cacheKey?: string,
+  rawHistory?: ChatHistoryTurn[]
+): Promise<string> {
+  const formattedHistory = normalizeGeminiHistory(rawHistory);
+  const canUseCache = Boolean(cacheKey) && formattedHistory.length === 0;
+
+  if (canUseCache && cacheKey) {
     const cached = getCachedAi(cacheKey);
     if (cached) return cached;
   }
@@ -703,17 +743,28 @@ async function generateWithGemini(prompt: string, systemInstruction: string, cac
       await sleepMs(delay + Math.floor(Math.random() * 200));
     }
     try {
-      const response = await ai.models.generateContent({
-        model: candidate.model,
-        contents: prompt,
-        config: buildGeminiConfig(systemInstruction),
-      });
+      let text: string | undefined;
+      if (formattedHistory.length > 0) {
+        const chat = ai.chats.create({
+          model: candidate.model,
+          history: formattedHistory,
+          config: buildGeminiConfig(systemInstruction),
+        });
+        const response = await chat.sendMessage({ message: prompt });
+        text = response.text?.trim();
+      } else {
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents: prompt,
+          config: buildGeminiConfig(systemInstruction),
+        });
+        text = response.text?.trim();
+      }
 
-      const text = response.text?.trim();
       if (!text) {
         throw new Error('Empty response from Gemini API');
       }
-      if (cacheKey) setCachedAi(cacheKey, text);
+      if (canUseCache && cacheKey) setCachedAi(cacheKey, text);
       return text;
     } catch (err: any) {
       lastError = err;
@@ -736,14 +787,18 @@ async function streamWithGemini(
   prompt: string,
   systemInstruction: string,
   res: Response,
-  cacheKey?: string
+  cacheKey?: string,
+  rawHistory?: ChatHistoryTurn[]
 ) {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  if (cacheKey) {
+  const formattedHistory = normalizeGeminiHistory(rawHistory);
+  const canUseCache = Boolean(cacheKey) && formattedHistory.length === 0;
+
+  if (canUseCache && cacheKey) {
     const cached = getCachedAi(cacheKey);
     if (cached) {
       res.write(`data: ${JSON.stringify({ chunk: cached, done: true, cached: true })}\n\n`);
@@ -766,11 +821,20 @@ async function streamWithGemini(
 
       let emittedAnyChunk = false;
       try {
-        const stream = await ai.models.generateContentStream({
-          model: candidate.model,
-          contents: prompt,
-          config: buildGeminiConfig(systemInstruction),
-        });
+        const stream =
+          formattedHistory.length > 0
+            ? await ai.chats
+                .create({
+                  model: candidate.model,
+                  history: formattedHistory,
+                  config: buildGeminiConfig(systemInstruction),
+                })
+                .sendMessageStream({ message: prompt })
+            : await ai.models.generateContentStream({
+                model: candidate.model,
+                contents: prompt,
+                config: buildGeminiConfig(systemInstruction),
+              });
 
         let fullText = '';
         for await (const chunk of stream) {
@@ -786,7 +850,7 @@ async function streamWithGemini(
           throw new Error('Empty stream response from Gemini API');
         }
 
-        if (cacheKey) {
+        if (canUseCache && cacheKey) {
           setCachedAi(cacheKey, fullText.trim());
         }
         res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
@@ -1355,7 +1419,7 @@ app.get('/api/users', (req: Request, res: Response) => {
 // --- 2. AI SPIRITUAL KNOWLEDGE & ORTHODOX SEARCH ENDPOINTS (STREAMING + CACHED) ---
 app.post('/api/gemini/spiritual-counsel', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { prompt, topic, baptismalName } = req.body;
+    const { prompt, topic, baptismalName, history } = req.body;
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       res.status(400).json({ error: 'እባክዎ ጥያቄዎን በግልጽ ይጻፉ።' });
       return;
@@ -1363,10 +1427,13 @@ app.post('/api/gemini/spiritual-counsel', async (req: Request, res: Response): P
 
     const systemInstruction = `${ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION}\nየተጠያቂው የክርስትና ስም: ${baptismalName || 'የእግዚአብሔር ልጅ'}።`;
     const cleanPrompt = prompt.trim().replace(/\s+/g, ' ');
-    const userMessage = `ዘርፍ/ርዕስ: ${topic || 'አጠቃላይ ኦርቶዶክሳዊ እውቀት'}\nጥያቄ: "${cleanPrompt}"\nእባክህ በኦርቶዶክስ ተዋሕዶ ቤተክርስቲያን ትምህርት፣ መጻሕፍት፣ ቀኖና እና አባታዊ ፍቅር መሠረት ግልጽና የተሟላ መልስ ስጠኝ።`;
+    const hasHistory = Array.isArray(history) && history.length > 0;
+    const userMessage = hasHistory
+      ? `ዘርፍ/ርዕስ: ${topic || 'አጠቃላይ ኦርቶዶክሳዊ እውቀት'}\nተከታይ ጥያቄ: "${cleanPrompt}"\nቀደም ሲል የተነሳውን ጥያቄና የሰጠኸውን መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ተጨማሪ ግልጽ ማብራሪያ በአማርኛ ስጥ።`
+      : `ዘርፍ/ርዕስ: ${topic || 'አጠቃላይ ኦርቶዶክሳዊ እውቀት'}\nጥያቄ: "${cleanPrompt}"\nእባክህ በኦርቶዶክስ ተዋሕዶ ቤተክርስቲያን ትምህርት፣ መጻሕፍት፣ ቀኖና እና አባታዊ ፍቅር መሠረት ግልጽና የተሟላ መልስ ስጠኝ።`;
     const cacheKey = `counsel:${topic || 'all'}:${cleanPrompt.toLowerCase()}`;
 
-    const reply = await generateWithGemini(userMessage, systemInstruction, cacheKey);
+    const reply = await generateWithGemini(userMessage, systemInstruction, cacheKey, history);
     res.json({ reply });
   } catch (error: any) {
     console.error('Gemini Counsel Error:', error);
@@ -1387,31 +1454,37 @@ app.post('/api/gemini/spiritual-counsel', async (req: Request, res: Response): P
 });
 
 app.post('/api/gemini/spiritual-counsel-stream', async (req: Request, res: Response): Promise<void> => {
-  const { prompt, topic, baptismalName } = req.body;
+  const { prompt, topic, baptismalName, history } = req.body;
   if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
     res.status(400).json({ error: 'እባክዎ ጥያቄዎን በግልጽ ይጻፉ።' });
     return;
   }
   const cleanPrompt = prompt.trim().replace(/\s+/g, ' ');
   const systemInstruction = `${ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION}\nየተጠያቂው የክርስትና ስም: ${baptismalName || 'የእግዚአብሔር ልጅ'}።`;
-  const userMessage = `ዘርፍ/ርዕስ: ${topic || 'አጠቃላይ ኦርቶዶክሳዊ እውቀት'}\nጥያቄ: "${cleanPrompt}"\nእባክህ በኦርቶዶክስ ተዋሕዶ ቤተክርስቲያን ትምህርት፣ መጻሕፍት፣ ቀኖና እና አባታዊ ፍቅር መሠረት ግልጽና የተሟላ መልስ ስጠኝ።`;
+  const hasHistory = Array.isArray(history) && history.length > 0;
+  const userMessage = hasHistory
+    ? `ዘርፍ/ርዕስ: ${topic || 'አጠቃላይ ኦርቶዶክሳዊ እውቀት'}\nተከታይ ጥያቄ: "${cleanPrompt}"\nቀደም ሲል የተነሳውን ጥያቄና የሰጠኸውን መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ተጨማሪ ግልጽ ማብራሪያ በአማርኛ ስጥ።`
+    : `ዘርፍ/ርዕስ: ${topic || 'አጠቃላይ ኦርቶዶክሳዊ እውቀት'}\nጥያቄ: "${cleanPrompt}"\nእባክህ በኦርቶዶክስ ተዋሕዶ ቤተክርስቲያን ትምህርት፣ መጻሕፍት፣ ቀኖና እና አባታዊ ፍቅር መሠረት ግልጽና የተሟላ መልስ ስጠኝ።`;
   const cacheKey = `counsel:${topic || 'all'}:${cleanPrompt.toLowerCase()}`;
-  await streamWithGemini(userMessage, systemInstruction, res, cacheKey);
+  await streamWithGemini(userMessage, systemInstruction, res, cacheKey, history);
 });
 
 app.post('/api/gemini/scripture-search', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { query, category } = req.body;
+    const { query, category, history } = req.body;
     if (!query || typeof query !== 'string' || !query.trim()) {
       res.status(400).json({ error: 'የሚፈለገውን ቃል ወይም ርዕስ ያስገቡ።' });
       return;
     }
     const cleanQuery = query.trim().replace(/\s+/g, ' ');
     const cat = String(category || 'ሁሉም የኦርቶዶክስ እውቀት');
-    const userPrompt = `የፍለጋ ዘርፍ: ${cat}\nርዕስ / ጥያቄ: "${cleanQuery}"\nስለዚህ ጉዳይ በኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እምነት መሠረት (ከመጽሐፍ ቅዱስ፣ ከነገረ መለኮት/ምሥጢራት፣ ከአበው ትምህርት፣ ከፍትሐ ነገሥት፣ ከገድላት/ታሪክ እና ከሥርዓተ ቤተክርስቲያን አንጻር) የተሟላ፣ ግልጽ እና ተጨባጭ ማብራሪያ ከነማስረጃው በአማርኛ አቅርብ።`;
+    const hasHistory = Array.isArray(history) && history.length > 0;
+    const userPrompt = hasHistory
+      ? `የፍለጋ ዘርፍ: ${cat}\nተጨማሪ/ተከታይ ጥያቄ: "${cleanQuery}"\nከላይ የመጀመሪያውን ጥያቄና የሰጠኸውን መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ተጨማሪ ግልጽ ማብራሪያ ከነማስረጃው በአማርኛ ስጥ።`
+      : `የፍለጋ ዘርፍ: ${cat}\nርዕስ / ጥያቄ: "${cleanQuery}"\nስለዚህ ጉዳይ በኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እምነት መሠረት (ከመጽሐፍ ቅዱስ፣ ከነገረ መለኮት/ምሥጢራት፣ ከአበው ትምህርት፣ ከፍትሐ ነገሥት፣ ከገድላት/ታሪክ እና ከሥርዓተ ቤተክርስቲያን አንጻር) የተሟላ፣ ግልጽ እና ተጨባጭ ማብራሪያ ከነማስረጃው በአማርኛ አቅርብ።`;
     const cacheKey = `search:${cat}:${cleanQuery.toLowerCase()}`;
 
-    const result = await generateWithGemini(userPrompt, ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION, cacheKey);
+    const result = await generateWithGemini(userPrompt, ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION, cacheKey, history);
     res.json({ result });
   } catch (error: any) {
     console.error('Gemini Orthodox Search Error:', error);
@@ -1432,16 +1505,19 @@ app.post('/api/gemini/scripture-search', async (req: Request, res: Response): Pr
 });
 
 app.post('/api/gemini/scripture-search-stream', async (req: Request, res: Response): Promise<void> => {
-  const { query, category } = req.body;
+  const { query, category, history } = req.body;
   if (!query || typeof query !== 'string' || !query.trim()) {
     res.status(400).json({ error: 'የሚፈለገውን ቃል ወይም ርዕስ ያስገቡ።' });
     return;
   }
   const cleanQuery = query.trim().replace(/\s+/g, ' ');
   const cat = String(category || 'ሁሉም የኦርቶዶክስ እውቀት');
-  const userPrompt = `የፍለጋ ዘርፍ: ${cat}\nርዕስ / ጥያቄ: "${cleanQuery}"\nስለዚህ ጉዳይ በኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እምነት መሠረት (ከመጽሐፍ ቅዱስ፣ ከነገረ መለኮት/ምሥጢራት፣ ከአበው ትምህርት፣ ከፍትሐ ነገሥት፣ ከገድላት/ታሪክ እና ከሥርዓተ ቤተክርስቲያን አንጻር) የተሟላ፣ ግልጽ እና ተጨባጭ ማብራሪያ ከነማስረጃው በአማርኛ አቅርብ።`;
+  const hasHistory = Array.isArray(history) && history.length > 0;
+  const userPrompt = hasHistory
+    ? `የፍለጋ ዘርፍ: ${cat}\nተጨማሪ/ተከታይ ጥያቄ: "${cleanQuery}"\nከላይ የመጀመሪያውን ጥያቄና የሰጠኸውን መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ተጨማሪ ግልጽ ማብራሪያ ከነማስረጃው በአማርኛ ስጥ።`
+    : `የፍለጋ ዘርፍ: ${cat}\nርዕስ / ጥያቄ: "${cleanQuery}"\nስለዚህ ጉዳይ በኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እምነት መሠረት (ከመጽሐፍ ቅዱስ፣ ከነገረ መለኮት/ምሥጢራት፣ ከአበው ትምህርት፣ ከፍትሐ ነገሥት፣ ከገድላት/ታሪክ እና ከሥርዓተ ቤተክርስቲያን አንጻር) የተሟላ፣ ግልጽ እና ተጨባጭ ማብራሪያ ከነማስረጃው በአማርኛ አቅርብ።`;
   const cacheKey = `search:${cat}:${cleanQuery.toLowerCase()}`;
-  await streamWithGemini(userPrompt, ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION, res, cacheKey);
+  await streamWithGemini(userPrompt, ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION, res, cacheKey, history);
 });
 
 // --- 2B. COMMUNITY ENGAGEMENT (LIKE, SHARE & PHONE CONTACTS DIRECTORY) ---

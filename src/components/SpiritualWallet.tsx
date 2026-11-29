@@ -437,7 +437,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
           <form onSubmit={handleDeposit} className="lg:col-span-7 p-5 sm:p-6 rounded-2xl bg-stone-900/60 border border-amber-900/30 space-y-4">
             <div>
               <label className="block text-xs font-semibold text-amber-200 mb-2">
-                ፩. የገቢው ዓይነት (Deposit Category)
+                ፩ (1). የገቢው ዓይነት (Deposit Category)
               </label>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {[
@@ -464,7 +464,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-amber-200 mb-2">
-                ፪. የገቢ መጠን (ብር - ETB)
+                ፪ (2). የገቢ መጠን (ብር - ETB)
               </label>
               <input
                 type="number"
@@ -492,7 +492,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-amber-200 mb-1">
-                  ፫. የላኩበት ባንክ / ዋሌት
+                  ፫ (3). የላኩበት ባንክ / ዋሌት
                 </label>
                 <select
                   value={senderBankName}
@@ -515,7 +515,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-amber-200 mb-1">
-                  ፬. የላኪው አካውንት ወይም ስልክ ቁጥር
+                  ፬ (4). የላኪው አካውንት ወይም ስልክ ቁጥር
                 </label>
                 <input
                   type="text"
@@ -529,7 +529,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-amber-200 mb-1">
-                  ፭. የላኪው ስም (Sender Name)
+                  ፭ (5). የላኪው ስም (Sender Name)
                 </label>
                 <input
                   type="text"
@@ -543,7 +543,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-amber-200 mb-1">
-                  ፮. የባንክ ደረሰኝ ቁጥር / Reference ID
+                  ፮ (6). የባንክ ደረሰኝ ቁጥር / Reference ID
                 </label>
                 <input
                   type="text"
@@ -557,7 +557,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-amber-200 mb-1">
-                ፯. የገቢ ማስታወሻ / የጸሎት ዓላማ (አማራጭ)
+                ፯ (7). የገቢ ማስታወሻ / የጸሎት ዓላማ (አማራጭ)
               </label>
               <input
                 type="text"
@@ -709,7 +709,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-amber-200 mb-1.5">
-                ፩. የሚወጣው የገንዘብ መጠን (ብር - ETB)
+                ፩ (1). የሚወጣው የገንዘብ መጠን (ብር - ETB)
               </label>
               <input
                 type="number"
@@ -743,7 +743,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-amber-200 mb-1">
-                  ፪. መቀበያ ባንክ ይምረጡ
+                  ፪ (2). መቀበያ ባንክ ይምረጡ
                 </label>
                 <select
                   value={withdrawBank}
@@ -760,7 +760,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-amber-200 mb-1">
-                  ፫. የባንክ አካውንት ቁጥር / ቴሌብር
+                  ፫ (3). የባንክ አካውንት ቁጥር / ቴሌብር
                 </label>
                 <input
                   type="text"
@@ -775,7 +775,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-amber-200 mb-1">
-                ፬. የተቀባዩ ሙሉ ስም (Account Holder Name)
+                ፬ (4). የተቀባዩ ሙሉ ስም (Account Holder Name)
               </label>
               <input
                 type="text"
@@ -789,7 +789,7 @@ export const SpiritualWallet: React.FC<SpiritualWalletProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-amber-200 mb-1">
-                ፭. የወጪው ምክንያት / ዝርዝር (Purpose of Withdrawal)
+                ፭ (5). የወጪው ምክንያት / ዝርዝር (Purpose of Withdrawal)
               </label>
               <input
                 type="text"

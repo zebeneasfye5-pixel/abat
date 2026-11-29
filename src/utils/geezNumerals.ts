@@ -81,3 +81,24 @@ export function annotateGeezNumerals(text: string): string {
     }
   );
 }
+
+/**
+ * Removes Markdown hash (#) and asterisk/star (*) symbols that appear next to
+ * headings, numbers, and text, while keeping bulleted & numbered structure clean.
+ */
+export function stripMarkdownSymbols(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/^[ \t]*#{1,6}[ \t]*/gm, '')
+    .replace(/[ \t]+#{1,6}[ \t]*$/gm, '')
+    .replace(/^[ \t]*\*+[ \t]+(?=\**(?:[\d\u1369-\u137C]))/gm, '')
+    .replace(/^[ \t]*\*[ \t]+/gm, '• ')
+    .replace(/[*#]+/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+$/gm, '');
+}
+
+export function formatSpiritualText(text: string): string {
+  return annotateGeezNumerals(stripMarkdownSymbols(text));
+}
+

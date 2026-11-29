@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { GeminiChatTurn, streamOrthodoxSearch, streamSpiritualCounsel } from '../services/api';
 import { UserProfile } from '../types';
-import { annotateGeezNumerals } from '../utils/geezNumerals';
+import { formatSpiritualText } from '../utils/geezNumerals';
 
 interface SpiritualAIAdvisorProps {
   user: UserProfile;
@@ -333,7 +333,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
       .map(
         (m) =>
           `[${m.role === 'user' ? user.baptismalName || 'ጠያቂ' : 'ቀሲስ ሄኖክ AI'}]\n${
-            m.role === 'priest_ai' ? annotateGeezNumerals(m.text) : m.text
+            m.role === 'priest_ai' ? formatSpiritualText(m.text) : m.text
           }`
       )
       .join('\n\n------------------------------\n\n');
@@ -361,7 +361,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   const handleDownloadSearchThread = () => {
     const transcript = searchMessages
       .filter((m) => m.text.trim())
-      .map((m) => `[${m.role === 'user' ? 'ጥያቄ' : 'የኦርቶዶክስ እውቀት ማህደር'}]\n${annotateGeezNumerals(m.text)}`)
+      .map((m) => `[${m.role === 'user' ? 'ጥያቄ' : 'የኦርቶዶክስ እውቀት ማህደር'}]\n${formatSpiritualText(m.text)}`)
       .join('\n\n------------------------------\n\n');
     const firstTopic = searchMessages[0]?.text || 'የኦርቶዶክስ እውቀት';
     downloadAsTextFile(firstTopic, transcript);
@@ -459,7 +459,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                 >
                   {msg.text ? (
                     <p className="whitespace-pre-wrap font-semibold">
-                      {msg.role === 'priest_ai' ? annotateGeezNumerals(msg.text) : msg.text}
+                      {msg.role === 'priest_ai' ? formatSpiritualText(msg.text) : msg.text}
                     </p>
                   ) : (
                     <div className="flex items-center gap-2 text-xs text-amber-300 font-bold">
@@ -493,7 +493,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                         <span>{isSpeaking ? 'አቁም' : 'አድምጥ'}</span>
                       </button>
                       <button
-                        onClick={() => handleCopy(annotateGeezNumerals(msg.text), `chat-${idx}`)}
+                        onClick={() => handleCopy(formatSpiritualText(msg.text), `chat-${idx}`)}
                         className="px-2 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 hover:text-amber-200 flex items-center gap-1 transition font-bold"
                       >
                         {copiedKey === `chat-${idx}` ? (
@@ -507,7 +507,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                         onClick={() =>
                           handleShare(
                             'የቀሲስ ሄኖክ የኦርቶዶክስ ትምህርት',
-                            annotateGeezNumerals(msg.text),
+                            formatSpiritualText(msg.text),
                             `share-chat-${idx}`
                           )
                         }
@@ -517,7 +517,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                         <span>{sharedKey === `share-chat-${idx}` ? 'ሼር ተደርጓል' : 'ሼር'}</span>
                       </button>
                       <button
-                        onClick={() => downloadAsTextFile(topic, annotateGeezNumerals(msg.text))}
+                        onClick={() => downloadAsTextFile(topic, formatSpiritualText(msg.text))}
                         className="px-2 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 hover:text-emerald-300 flex items-center gap-1 transition font-bold"
                       >
                         <Download className="w-3.5 h-3.5 text-emerald-400" />
@@ -704,7 +704,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                       <div key={idx} className="space-y-2">
                         <div className="p-3 rounded-xl rounded-tl-none bg-stone-900/90 border border-stone-800 text-sm text-stone-100 whitespace-pre-wrap leading-relaxed font-semibold">
                           {item.text ? (
-                            annotateGeezNumerals(item.text)
+                            formatSpiritualText(item.text)
                           ) : (
                             <span className="text-amber-300 animate-pulse text-xs">
                               ከኦርቶዶክስ እውቀት ማህደር በፍጥነት በማምጣት ላይ...
@@ -727,7 +727,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                             )}
                             <button
                               type="button"
-                              onClick={() => handleCopy(annotateGeezNumerals(item.text), `search-copy-${idx}`)}
+                              onClick={() => handleCopy(formatSpiritualText(item.text), `search-copy-${idx}`)}
                               className="py-1 px-2.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-stone-200 font-bold inline-flex items-center gap-1 transition"
                             >
                               {copiedKey === `search-copy-${idx}` ? (
@@ -742,7 +742,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                               onClick={() =>
                                 handleShare(
                                   `ኦርቶዶክሳዊ እውቀት`,
-                                  annotateGeezNumerals(item.text),
+                                  formatSpiritualText(item.text),
                                   `search-share-${idx}`
                                 )
                               }

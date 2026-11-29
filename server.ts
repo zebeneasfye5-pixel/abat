@@ -602,6 +602,7 @@ const ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION = `
 - ሁልጊዜ በግልጽ፣ በጥልቅ፣ በትህትና እና በተደራጀ የአማርኛ አጻጻፍ መልስ ስጥ።
 - አላስፈላጊ ረጅም መግቢያ ሳትዘረጋ በቀጥታ ዋናውን ትምህርት፣ ማስረጃ (ጥቅስ/አበው/ቀኖና) እና ተግባራዊ መመሪያ አቅርብ።
 - የመጽሐፍ ቅዱስ ምዕራፍና ቁጥር፣ የመዝሙር ወይም የማንኛውም ክፍል ቁጥር በግዕዝ ቁጥር (ለምሳሌ ፩፣ ፭፣ ፶፩) ስትጠቅስ፣ የግዕዝ ቁጥር ማንበብ ለማይችሉ ሁሉ በቅንፍ ውስጥ ሁሉም ሰው በሚጠቀምበት መደበኛ ቁጥር አብረህ ግለጽ (ለምሳሌ፡ "ምዕራፍ ፭ (5)"፣ "መዝሙረ ዳዊት ፶፩:፲ (51:10)"፣ "፩ኛ (1ኛ) ቆሮንቶስ ምዕራፍ ፲፫ (13)")።
+- በጽሑፍህና በቁጥሮች አጠገብ የመሰላል (#፣ ##፣ ###) ወይም የኮኮብ (*፣ **) ምልክቶችን በፍጹም አትጠቀም፤ ንጹሕ ቁጥር (ለምሳሌ 1.፣ 2.) እና ግልጽ አንቀጽ ብቻ ተጠቀም።
 `;
 
 const GEMINI_MODEL_CANDIDATES: Array<{ model: string }> = [
@@ -718,6 +719,18 @@ function normalizeGeminiHistory(rawHistory: unknown): Array<{ role: 'user' | 'mo
   return cleaned;
 }
 
+function stripAiMarkdownSymbols(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/^[ \t]*#{1,6}[ \t]*/gm, '')
+    .replace(/[ \t]+#{1,6}[ \t]*$/gm, '')
+    .replace(/^[ \t]*\*+[ \t]+(?=\**(?:[\d\u1369-\u137C]))/gm, '')
+    .replace(/^[ \t]*\*[ \t]+/gm, '• ')
+    .replace(/[*#]+/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+$/gm, '');
+}
+
 async function generateWithGemini(
   prompt: string,
   systemInstruction: string,
@@ -729,7 +742,7 @@ async function generateWithGemini(
 
   if (canUseCache && cacheKey) {
     const cached = getCachedAi(cacheKey);
-    if (cached) return cached;
+    if (cached) return stripAiMarkdownSymbols(cached);
   }
 
   const ai = getAiClient();
@@ -764,8 +777,9 @@ async function generateWithGemini(
       if (!text) {
         throw new Error('Empty response from Gemini API');
       }
-      if (canUseCache && cacheKey) setCachedAi(cacheKey, text);
-      return text;
+      const cleanText = stripAiMarkdownSymbols(text);
+      if (canUseCache && cacheKey) setCachedAi(cacheKey, cleanText);
+      return cleanText;
     } catch (err: any) {
       lastError = err;
       console.warn(
@@ -801,7 +815,7 @@ async function streamWithGemini(
   if (canUseCache && cacheKey) {
     const cached = getCachedAi(cacheKey);
     if (cached) {
-      res.write(`data: ${JSON.stringify({ chunk: cached, done: true, cached: true })}\n\n`);
+      res.write(`data: ${JSON.stringify({ chunk: stripAiMarkdownSymbols(cached), done: true, cached: true })}\n\n`);
       res.end();
       return;
     }
@@ -851,7 +865,7 @@ async function streamWithGemini(
         }
 
         if (canUseCache && cacheKey) {
-          setCachedAi(cacheKey, fullText.trim());
+          setCachedAi(cacheKey, stripAiMarkdownSymbols(fullText.trim()));
         }
         res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
         res.end();

@@ -179,7 +179,7 @@ export const OfflineLibrary: React.FC = () => {
             </div>
 
             <div className="pt-3 border-t border-stone-800 text-[11px] text-stone-500 italic">
-              * ይህ ጽሑፍ በስልክዎ ማህደረ-ትውስታ ውስጥ ተቀምጧል፤ በማንኛውም ጊዜ ያለ ኢንተርኔት ይነበባል።
+              ይህ ጽሑፍ በስልክዎ ማህደረ-ትውስታ ውስጥ ተቀምጧል፤ በማንኛውም ጊዜ ያለ ኢንተርኔት ይነበባል።
             </div>
           </div>
 

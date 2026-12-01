@@ -133,7 +133,9 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
               <img
                 src={priestHeroImg}
                 alt="ቀሲስ ሄኖክ በመስቀል ሲባርኩ"
+                loading="eager"
                 decoding="async"
+                fetchPriority="high"
                 className="w-full h-[380px] sm:h-[460px] object-cover object-top filter brightness-95 group-hover:scale-102 transition-transform duration-700"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-stone-950 via-stone-950/20 to-transparent" />

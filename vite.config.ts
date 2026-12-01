@@ -14,14 +14,12 @@ export default defineConfig(() => {
         filename: 'sw.js',
         manifestFilename: 'manifest.webmanifest',
         devOptions: {
-          enabled: true,
+          enabled: false,
         },
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
           'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
         ],
         manifest: {
           id: '/',
@@ -60,8 +58,9 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2,webp,jpg,jpeg}'],
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          globPatterns: ['**/*.{js,css,html,ico,svg}'],
+          globIgnores: ['**/*.docx', '**/*.jpg', '**/*.jpeg', '**/*.webp', '**/Qesis_Henok_*'],
+          maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
@@ -71,6 +70,20 @@ export default defineConfig(() => {
             {
               urlPattern: /^\/api\/.*$/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\.(?:png|jpg|jpeg|webp|woff2)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'media-assets-cache',
+                expiration: {
+                  maxEntries: 40,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
             },
             {
               urlPattern: /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\/.*/i,

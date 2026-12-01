@@ -61,7 +61,11 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-testConnection();
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    testConnection();
+  }, 2500);
+}
 
 export enum OperationType {
   CREATE = 'create',

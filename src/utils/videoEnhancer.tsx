@@ -7,25 +7,41 @@ let sharedSampleCanvas: HTMLCanvasElement | null = null;
 let sharedAudioCtx: AudioContext | null = null;
 
 /**
+ * Returns a single shared AudioContext synchronized to one hardware clock
+ * so Web Audio playback, mic telemetry, and relay never compete on mobile devices.
+ */
+export function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Unlock/prewarm Web Audio API right inside a user navigation click
  * so incoming call audio starts playing immediately with zero autoplay delay.
  */
 export function prewarmAudioPlayback(): void {
-  if (typeof window === 'undefined') return;
+  const ctx = getSharedAudioContext();
+  if (!ctx) return;
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
-      sharedAudioCtx = new AudioCtx();
-    }
-    if (sharedAudioCtx.state === 'suspended') {
-      sharedAudioCtx.resume().catch(() => {});
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
     }
     // Play a silent 1-sample buffer to permanently unlock audio output on iOS/Android
-    const buf = sharedAudioCtx.createBuffer(1, 1, sharedAudioCtx.sampleRate || 48000);
-    const src = sharedAudioCtx.createBufferSource();
+    const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
+    const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(sharedAudioCtx.destination);
+    src.connect(ctx.destination);
     src.start(0);
   } catch {
     // Ignore on restricted environments

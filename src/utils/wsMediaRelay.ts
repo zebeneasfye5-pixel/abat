@@ -1,6 +1,8 @@
 // Universal HTTPS/WSS Port-443 Media Relay Fallback
-// Features continuous ring-buffer jitter smoothing, anti-aliased downsampling, soft VAD hangover,
-// and strict audio-over-video WebSocket prioritization so voices stay crystal clear on mobile 3G/4G.
+// Features adaptive ring-buffer jitter smoothing, 24kHz wideband anti-aliased capture,
+// 75Hz DC/hum filter, soft speech AGC, and shared unlocked AudioContext so voices stay crystal clear.
+
+import { getSharedAudioContext } from './videoEnhancer';
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -29,6 +31,7 @@ interface PeerAudioQueue {
   bufferedSamples: number;
   primed: boolean;
   lastChunkAt: number;
+  lastUnderrunAt: number;
   fadeInRemaining: number;
 }
 
@@ -48,23 +51,24 @@ export class WsMediaAudioPlayer {
     if (typeof window === 'undefined') return null;
 
     if (!this.ctx || this.ctx.state === 'closed') {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return null;
-      this.ctx = new AudioCtx();
+      this.ctx = getSharedAudioContext();
+      this.processor = null;
+      this.silentSource = null;
     }
+    if (!this.ctx) return null;
 
-    if (!this.processor && this.ctx) {
+    if (!this.processor) {
       try {
         const ctx = this.ctx;
-        // Continuous single output stream eliminates per-chunk BufferSource gaps & clicks
         const processor = ctx.createScriptProcessor(1024, 1, 1);
         const silentInput = ctx.createGain();
         silentInput.gain.value = 0;
 
         const outSampleRate = ctx.sampleRate || 48000;
-        const targetJitterSamples = Math.round(outSampleRate * 0.045); // 45ms ultra-fast start jitter cushion
-        const maxBufferSamples = Math.round(outSampleRate * 0.35);
-        const fadeLen = Math.round(outSampleRate * 0.006); // 6ms smooth fade
+        const baseJitterSamples = Math.round(outSampleRate * 0.095); // 95ms stable initial jitter cushion
+        const adaptiveJitterSamples = Math.round(outSampleRate * 0.145); // 145ms after recent jitter spike
+        const maxBufferSamples = Math.round(outSampleRate * 0.45);
+        const fadeLen = Math.round(outSampleRate * 0.01); // 10ms click-free fade
 
         processor.onaudioprocess = (ev) => {
           const out = ev.outputBuffer.getChannelData(0);
@@ -72,13 +76,12 @@ export class WsMediaAudioPlayer {
           const nowMs = Date.now();
 
           for (const [peerId, q] of this.peerQueues.entries()) {
-            if (nowMs - q.lastChunkAt > 10000 && q.bufferedSamples === 0) {
+            if (nowMs - q.lastChunkAt > 12000 && q.bufferedSamples === 0) {
               this.peerQueues.delete(peerId);
               continue;
             }
 
             if (this.globalMuted) {
-              // Drain quietly when muted so stale audio never accumulates
               const drop = Math.min(q.bufferedSamples, out.length);
               q.readPos = (q.readPos + drop) % q.capacity;
               q.bufferedSamples -= drop;
@@ -86,8 +89,11 @@ export class WsMediaAudioPlayer {
               continue;
             }
 
+            const neededPrime =
+              nowMs - q.lastUnderrunAt < 4000 ? adaptiveJitterSamples : baseJitterSamples;
+
             if (!q.primed) {
-              if (q.bufferedSamples >= targetJitterSamples || (q.bufferedSamples > 0 && nowMs - q.lastChunkAt > 75)) {
+              if (q.bufferedSamples >= neededPrime || (q.bufferedSamples > 0 && nowMs - q.lastChunkAt > 120)) {
                 q.primed = true;
                 q.fadeInRemaining = fadeLen;
               } else {
@@ -95,9 +101,9 @@ export class WsMediaAudioPlayer {
               }
             }
 
-            // Cap excessive latency buildup smoothly
+            // Cap excessive latency buildup smoothly without abrupt jumps
             if (q.bufferedSamples > maxBufferSamples) {
-              const trim = q.bufferedSamples - targetJitterSamples;
+              const trim = q.bufferedSamples - adaptiveJitterSamples;
               q.readPos = (q.readPos + trim) % q.capacity;
               q.bufferedSamples -= trim;
               q.fadeInRemaining = fadeLen;
@@ -106,6 +112,7 @@ export class WsMediaAudioPlayer {
             const toRead = Math.min(q.bufferedSamples, out.length);
             if (toRead === 0) {
               q.primed = false;
+              q.lastUnderrunAt = nowMs;
               continue;
             }
 
@@ -120,7 +127,6 @@ export class WsMediaAudioPlayer {
                 q.fadeInRemaining--;
               }
 
-              // Soft fade-out on trailing edge before entering silence to prevent clicks
               if (underrunAfter && i >= toRead - fadeLen) {
                 const remainingTail = toRead - 1 - i;
                 sample *= remainingTail / fadeLen;
@@ -132,13 +138,14 @@ export class WsMediaAudioPlayer {
 
             if (q.bufferedSamples === 0) {
               q.primed = false;
+              q.lastUnderrunAt = nowMs;
             }
           }
 
-          // Soft limiter so overlapping speakers never clip harshly
+          // Soft limiter so overlapping speakers stay clear and never clip
           for (let i = 0; i < out.length; i++) {
             const v = out[i];
-            if (v > 0.95 || v < -0.95) {
+            if (v > 0.92 || v < -0.92) {
               out[i] = Math.tanh(v);
             }
           }
@@ -175,7 +182,7 @@ export class WsMediaAudioPlayer {
     }
   }
 
-  playChunk(peerId: string, pcm16Base64: string, sampleRate = 16000, isMuted = false) {
+  playChunk(peerId: string, pcm16Base64: string, sampleRate = 24000, isMuted = false) {
     this.globalMuted = isMuted;
     if (isMuted || !pcm16Base64) return;
 
@@ -196,7 +203,7 @@ export class WsMediaAudioPlayer {
 
       let q = this.peerQueues.get(peerId);
       if (!q) {
-        const capacity = outSampleRate * 2; // 2-second ring buffer
+        const capacity = outSampleRate * 2;
         q = {
           buffer: new Float32Array(capacity),
           capacity,
@@ -205,13 +212,13 @@ export class WsMediaAudioPlayer {
           bufferedSamples: 0,
           primed: false,
           lastChunkAt: Date.now(),
+          lastUnderrunAt: 0,
           fadeInRemaining: 0,
         };
         this.peerQueues.set(peerId, q);
       }
       q.lastChunkAt = Date.now();
 
-      // Linear interpolation upsampling (16kHz -> device 48kHz/44.1kHz) for warm, distortion-free voice
       for (let i = 0; i < resampledLen; i++) {
         const srcPos = i / ratio;
         const idx0 = Math.min(int16.length - 1, Math.floor(srcPos));
@@ -240,9 +247,6 @@ export class WsMediaAudioPlayer {
     } catch {}
     this.processor = null;
     this.silentSource = null;
-    if (this.ctx && this.ctx.state !== 'closed') {
-      this.ctx.close().catch(() => {});
-    }
     this.ctx = null;
   }
 }
@@ -268,7 +272,7 @@ export class WsMediaSender {
   private audioSource: MediaStreamAudioSourceNode | null = null;
   private processor: ScriptProcessorNode | null = null;
   private muteGain: GainNode | null = null;
-  private attachedStreamId: string | null = null;
+  private attachedTrackId: string | null = null;
   private lastVoiceActivityAt = 0;
   private running = false;
 
@@ -279,12 +283,13 @@ export class WsMediaSender {
   start() {
     if (this.running) return;
     this.running = true;
+    this.lastVoiceActivityAt = performance.now();
 
     this.videoTimer = window.setInterval(() => {
       if (!this.running) return;
       this.maybeSendVideoFrame();
       this.ensureAudioCapture();
-    }, 150);
+    }, 160);
 
     this.ensureAudioCapture();
     this.maybeSendVideoFrame();
@@ -332,10 +337,10 @@ export class WsMediaSender {
     const ws = this.opts.getWs();
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
-    // Prioritize audio packets: throttle or skip JPEG video frames whenever WS buffer starts backing up
-    if (ws.bufferedAmount > 45_000) return;
+    // Strictly prioritize audio packets: never send video frames if socket has queued audio/bytes
+    if (ws.bufferedAmount > 35_000) return;
     const now = performance.now();
-    const minInterval = ws.bufferedAmount > 15_000 ? 1500 : 800;
+    const minInterval = ws.bufferedAmount > 12_000 ? 1500 : 800;
     if (now - this.lastVideoSentAt < minInterval) return;
 
     const videoEl = this.resolveReadyVideoElement();
@@ -377,9 +382,11 @@ export class WsMediaSender {
       return;
     }
     const stream = this.opts.getLocalStream();
-    if (!stream || stream.getAudioTracks().length === 0) return;
+    const audioTracks = stream?.getAudioTracks() || [];
+    if (!stream || audioTracks.length === 0) return;
+    const activeTrackId = audioTracks[0].id;
 
-    if (this.attachedStreamId === stream.id && this.audioCtx) {
+    if (this.attachedTrackId === activeTrackId && this.audioCtx && this.processor) {
       if (this.audioCtx.state === 'suspended') {
         this.audioCtx.resume().catch(() => {});
       }
@@ -387,32 +394,36 @@ export class WsMediaSender {
     }
 
     this.teardownAudio();
-    this.attachedStreamId = stream.id;
+    this.attachedTrackId = activeTrackId;
 
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      const ctx = new AudioCtx();
+      const ctx = getSharedAudioContext();
+      if (!ctx) return;
       this.audioCtx = ctx;
       if (ctx.state === 'suspended') {
         ctx.resume().catch(() => {});
       }
 
-      const audioOnlyStream = new MediaStream(stream.getAudioTracks());
+      const audioOnlyStream = new MediaStream([audioTracks[0]]);
       const source = ctx.createMediaStreamSource(audioOnlyStream);
-      // 2048 samples (~42ms @ 48kHz) delivers fast voice startup while keeping framing overhead low
       const processor = ctx.createScriptProcessor(2048, 1, 1);
       const muteGain = ctx.createGain();
       muteGain.gain.value = 0;
 
-      const targetRate = 16000;
       const srcRate = ctx.sampleRate || 48000;
+      const targetRate = srcRate >= 24000 ? 24000 : srcRate;
       const ratio = srcRate / targetRate;
+
+      // DC-blocking 75Hz high-pass state for wind/hum removal
+      let prevIn = 0;
+      let prevHp = 0;
+      const hpAlpha = Math.exp((-2 * Math.PI * 75) / srcRate);
 
       processor.onaudioprocess = (ev) => {
         if (!this.running || !this.opts.isMicEnabled()) return;
         if (this.opts.shouldSendAudio && !this.opts.shouldSendAudio()) return;
         const ws = this.opts.getWs();
-        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 280_000) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 320_000) return;
 
         const input = ev.inputBuffer.getChannelData(0);
         const outLen = Math.floor(input.length / ratio);
@@ -422,28 +433,33 @@ export class WsMediaSender {
         let energySum = 0;
         let peak = 0;
 
-        // Box-averaging anti-aliased downsample preserves natural speech timbre
         for (let i = 0; i < outLen; i++) {
           const startIdx = Math.floor(i * ratio);
           const endIdx = Math.min(input.length, Math.max(startIdx + 1, Math.floor((i + 1) * ratio)));
           let acc = 0;
           for (let j = startIdx; j < endIdx; j++) {
-            acc += input[j];
+            const x = input[j];
+            const hp = hpAlpha * (prevHp + x - prevIn);
+            prevIn = x;
+            prevHp = hp;
+            acc += hp;
           }
-          const avgSample = Math.max(-1, Math.min(1, acc / (endIdx - startIdx)));
-          const absVal = Math.abs(avgSample);
+          // Gentle speech presence boost with soft saturation to lift quiet voices without clipping
+          const rawSample = acc / (endIdx - startIdx);
+          const boosted = Math.tanh(rawSample * 1.25);
+          const absVal = Math.abs(boosted);
           energySum += absVal;
           if (absVal > peak) peak = absVal;
-          pcm16[i] = avgSample < 0 ? avgSample * 0x8000 : avgSample * 0x7fff;
+          pcm16[i] = boosted < 0 ? boosted * 0x8000 : boosted * 0x7fff;
         }
 
         const nowMs = performance.now();
         const avgEnergy = energySum / outLen;
-        if (avgEnergy >= 0.00025 || peak >= 0.002) {
+        if (avgEnergy >= 0.00016 || peak >= 0.0012) {
           this.lastVoiceActivityAt = nowMs;
         }
-        // Keep streaming 900ms after last speech syllable so word endings/pauses are NEVER clipped
-        if (nowMs - this.lastVoiceActivityAt > 900) return;
+        // Keep streaming 1400ms after last speech syllable so word endings & soft pauses stay seamless
+        if (nowMs - this.lastVoiceActivityAt > 1400) return;
 
         const b64 = uint8ToBase64(new Uint8Array(pcm16.buffer));
         ws.send(
@@ -471,15 +487,12 @@ export class WsMediaSender {
       this.processor?.disconnect();
       this.audioSource?.disconnect();
       this.muteGain?.disconnect();
-      if (this.audioCtx && this.audioCtx.state !== 'closed') {
-        this.audioCtx.close().catch(() => {});
-      }
     } catch {}
     this.processor = null;
     this.audioSource = null;
     this.muteGain = null;
     this.audioCtx = null;
-    this.attachedStreamId = null;
+    this.attachedTrackId = null;
   }
 
   stop() {

@@ -50,6 +50,7 @@ import {
   resolveVideoFilterCss,
   enhanceCameraTrackHardware,
   prewarmAudioPlayback,
+  getSharedAudioContext,
 } from '../utils/videoEnhancer';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -94,8 +95,9 @@ function preferRobustOpusSdp(sdp?: string): string | undefined {
     if (line.startsWith(fmtpPrefix)) {
       replaced = true;
       let next = setSdpFmtpParam(line, 'useinbandfec', '1');
-      next = setSdpFmtpParam(next, 'usedtx', '1');
-      next = setSdpFmtpParam(next, 'maxaveragebitrate', '24000');
+      next = setSdpFmtpParam(next, 'usedtx', '0');
+      next = setSdpFmtpParam(next, 'stereo', '0');
+      next = setSdpFmtpParam(next, 'maxaveragebitrate', '40000');
       return next;
     }
     return line;
@@ -103,7 +105,7 @@ function preferRobustOpusSdp(sdp?: string): string | undefined {
   if (!replaced) {
     const idx = nextLines.findIndex((l) => l.startsWith(`a=rtpmap:${opusPt} `));
     if (idx !== -1) {
-      nextLines.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=24000`);
+      nextLines.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;stereo=0;maxaveragebitrate=40000`);
     }
   }
   return nextLines.join('\r\n');
@@ -160,7 +162,7 @@ async function applySenderPriority(sender: RTCRtpSender | undefined, kind: 'audi
       });
       (params as any).degradationPreference = 'balanced';
     } else {
-      params.encodings[0].maxBitrate = 24_000;
+      params.encodings[0].maxBitrate = 40_000;
       (params.encodings[0] as any).priority = 'high';
       (params.encodings[0] as any).networkPriority = 'high';
     }
@@ -314,6 +316,7 @@ const RemoteVideoTile: React.FC<{
   const tileRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const attachedAudioTrackIdRef = useRef<string | null>(null);
   const [needsAudioTap, setNeedsAudioTap] = useState(false);
   const [hasDecodedVideo, setHasDecodedVideo] = useState(false);
   const [hasLiveVideoTrack, setHasLiveVideoTrack] = useState(false);
@@ -340,9 +343,36 @@ const RemoteVideoTile: React.FC<{
       setHasDecodedVideo(false);
       setHasLiveVideoTrack(false);
       setHasLiveAudioTrack(false);
+      attachedAudioTrackIdRef.current = null;
+      if (audioEl) audioEl.srcObject = null;
       onVideoHealthChange?.(peer.peerId, false);
       return;
     }
+
+    const syncAudioElement = () => {
+      if (!audioEl) return;
+      const audioTrack = stream.getAudioTracks()[0];
+      audioEl.muted = isGlobalAudioMuted;
+      audioEl.volume = 1.0;
+      if (!audioTrack) {
+        attachedAudioTrackIdRef.current = null;
+        if (audioEl.srcObject) audioEl.srcObject = null;
+        setNeedsAudioTap(false);
+        return;
+      }
+      if (attachedAudioTrackIdRef.current !== audioTrack.id || !audioEl.srcObject) {
+        attachedAudioTrackIdRef.current = audioTrack.id;
+        audioEl.srcObject = new MediaStream([audioTrack]);
+      }
+      if (!isGlobalAudioMuted) {
+        audioEl
+          .play()
+          .then(() => setNeedsAudioTap(false))
+          .catch(() => setNeedsAudioTap(true));
+      } else {
+        setNeedsAudioTap(false);
+      }
+    };
 
     const updateTrackStatus = () => {
       setHasLiveVideoTrack(stream.getVideoTracks().some((t) => t.readyState === 'live' && !t.muted));
@@ -350,9 +380,14 @@ const RemoteVideoTile: React.FC<{
     };
     updateTrackStatus();
 
+    const handleTrackUnmute = () => {
+      updateTrackStatus();
+      syncAudioElement();
+    };
+
     const tracks = stream.getTracks();
     tracks.forEach((t) => {
-      t.addEventListener('unmute', updateTrackStatus);
+      t.addEventListener('unmute', handleTrackUnmute);
       t.addEventListener('mute', updateTrackStatus);
       t.addEventListener('ended', updateTrackStatus);
     });
@@ -365,20 +400,7 @@ const RemoteVideoTile: React.FC<{
       videoEl.muted = true;
       videoEl.play().catch(() => {});
     }
-    if (audioEl) {
-      if (audioEl.srcObject !== stream) {
-        audioEl.srcObject = stream;
-      }
-      audioEl.muted = isGlobalAudioMuted;
-      if (!isGlobalAudioMuted && stream.getAudioTracks().length > 0) {
-        audioEl
-          .play()
-          .then(() => setNeedsAudioTap(false))
-          .catch(() => setNeedsAudioTap(true));
-      } else {
-        setNeedsAudioTap(false);
-      }
-    }
+    syncAudioElement();
 
     checkVideoFrames();
     const initialQuickCheck = window.setTimeout(checkVideoFrames, 120);
@@ -390,11 +412,11 @@ const RemoteVideoTile: React.FC<{
       }
       if (audioEl) {
         audioEl.muted = isGlobalAudioMuted;
-        if (!isGlobalAudioMuted && audioEl.paused && stream.getAudioTracks().length > 0) {
+        if (!isGlobalAudioMuted && stream.getAudioTracks().length > 0 && audioEl.paused) {
           audioEl.play().then(() => setNeedsAudioTap(false)).catch(() => {});
         }
       }
-    }, 350);
+    }, 450);
 
     const lightPoll = window.setInterval(() => {
       if (lightMode !== 'auto') return;
@@ -407,7 +429,7 @@ const RemoteVideoTile: React.FC<{
       clearInterval(healthPoll);
       clearInterval(lightPoll);
       tracks.forEach((t) => {
-        t.removeEventListener('unmute', updateTrackStatus);
+        t.removeEventListener('unmute', handleTrackUnmute);
         t.removeEventListener('mute', updateTrackStatus);
         t.removeEventListener('ended', updateTrackStatus);
       });
@@ -631,7 +653,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
   const [isVideoOn, setIsVideoOn] = useState(true);
   const [isMicOn, setIsMicOn] = useState(true);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
-  const [myVolume, setMyVolume] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [isHandRaised, setIsHandRaised] = useState(false);
   const [audioHymnPlaying, setAudioHymnPlaying] = useState(false);
   const [isGlobalAudioMuted, setIsGlobalAudioMuted] = useState(false);
@@ -660,17 +682,21 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     `${user.id || 'peer'}-${Math.random().toString(36).slice(2, 7)}`
   );
   const selfTileRef = useRef<HTMLDivElement | null>(null);
+  const micBarRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const micAnalyserSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const isSpeakingRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
   const liveKitRoomRef = useRef<any>(null);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const remoteStreamsMapRef = useRef<Map<string, MediaStream>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const pendingRenegotiationRef = useRef<Set<string>>(new Set());
   const webrtcVideoHealthRef = useRef<Map<string, boolean>>(new Map());
   const webrtcAudioFlowingRef = useRef<Map<string, boolean>>(new Map());
   const inboundAudioBytesRef = useRef<Map<string, { bytes: number; stalledChecks: number }>>(new Map());
@@ -864,6 +890,30 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
     pc.oniceconnectionstatechange = handleConnState;
     pc.onconnectionstatechange = handleConnState;
+    pc.onsignalingstatechange = async () => {
+      if (
+        pc.signalingState === 'stable' &&
+        pendingRenegotiationRef.current.has(targetPeerId) &&
+        wsRef.current?.readyState === WebSocket.OPEN &&
+        !liveKitRoomRef.current
+      ) {
+        pendingRenegotiationRef.current.delete(targetPeerId);
+        try {
+          const offer = await pc.createOffer();
+          const tunedSdp = preferRobustOpusSdp(offer.sdp);
+          const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
+          await pc.setLocalDescription(tunedOffer);
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'webrtc-signal',
+              roomId: ROOM_ID,
+              targetPeerId,
+              signal: { sdp: tunedOffer },
+            })
+          );
+        } catch {}
+      }
+    };
 
     return pc;
   }, []);
@@ -1013,9 +1063,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 } else {
                   const pub = await lkRoom.localParticipant.publishTrack(t, {
                     source: Track.Source.Microphone,
-                    dtx: true,
+                    dtx: false,
                     red: true,
-                    audioPreset: { maxBitrate: 28_000 },
+                    audioPreset: { maxBitrate: 40_000 },
                   });
                   if (pub?.track?.sender) {
                     applySenderPriority(pub.track.sender, 'audio', videoQualityRef.current);
@@ -1058,33 +1108,49 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           localVideoRef.current.play().catch(() => {});
         }
 
-        // Studio Mic Meter
+        // Studio Mic Meter driven directly via DOM ref (zero 60fps whole-room React re-renders)
         if (acquiredStream.getAudioTracks().length > 0) {
           try {
-            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-            const ctx = new AudioCtx();
-            audioContextRef.current = ctx;
-            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-            const source = ctx.createMediaStreamSource(acquiredStream);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 64;
-            analyserRef.current = analyser;
-            source.connect(analyser);
+            const ctx = getSharedAudioContext();
+            if (ctx) {
+              audioContextRef.current = ctx;
+              if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+              try {
+                micAnalyserSourceRef.current?.disconnect();
+              } catch {}
+              const source = ctx.createMediaStreamSource(new MediaStream([acquiredStream.getAudioTracks()[0]]));
+              const analyser = ctx.createAnalyser();
+              analyser.fftSize = 64;
+              micAnalyserSourceRef.current = source;
+              analyserRef.current = analyser;
+              source.connect(analyser);
 
-            const dataArray = new Uint8Array(analyser.frequencyBinCount);
-            const updateVol = () => {
-              if (isCancelled) return;
-              if (analyserRef.current && isMicOnRef.current) {
-                analyserRef.current.getByteFrequencyData(dataArray);
-                let sum = 0;
-                for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-                setMyVolume(Math.min(100, Math.round((sum / dataArray.length / 128) * 100)));
-              } else {
-                setMyVolume(0);
-              }
+              const dataArray = new Uint8Array(analyser.frequencyBinCount);
+              let lastMeterAt = 0;
+              const updateVol = (now = 0) => {
+                if (isCancelled) return;
+                if (now - lastMeterAt >= 70) {
+                  lastMeterAt = now;
+                  let pct = 0;
+                  if (analyserRef.current && isMicOnRef.current) {
+                    analyserRef.current.getByteFrequencyData(dataArray);
+                    let sum = 0;
+                    for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+                    pct = Math.min(100, Math.round((sum / dataArray.length / 128) * 100));
+                  }
+                  if (micBarRef.current) {
+                    micBarRef.current.style.width = `${pct}%`;
+                  }
+                  const speakingNow = pct > 12 && isMicOnRef.current;
+                  if (speakingNow !== isSpeakingRef.current) {
+                    isSpeakingRef.current = speakingNow;
+                    setIsSpeaking(speakingNow);
+                  }
+                }
+                animFrameRef.current = requestAnimationFrame(updateVol);
+              };
               animFrameRef.current = requestAnimationFrame(updateVol);
-            };
-            updateVol();
+            }
           } catch {}
         }
 
@@ -1095,7 +1161,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
             await publishStreamToLiveKit(liveKitRoomRef.current, Track, acquiredStream);
           } catch {}
         } else if (peerConnectionsRef.current.size > 0) {
-          // Swap tracks directly into pre-allocated sendrecv transceivers (0ms delay, no extra offer round-trip needed)
+          // Swap tracks directly into pre-allocated sendrecv transceivers (0ms delay, queued renegotiation if busy)
           await Promise.all(
             Array.from(peerConnectionsRef.current.entries()).map(async ([peerId, pc]) => {
               let needsRenegotiation = false;
@@ -1119,21 +1185,25 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 }
               }
               await applyStudioEncoderTuning(pc, videoQualityRef.current);
-              if (needsRenegotiation && pc.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
-                try {
-                  const offer = await pc.createOffer();
-                  const tunedSdp = preferRobustOpusSdp(offer.sdp);
-                  const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
-                  await pc.setLocalDescription(tunedOffer);
-                  wsRef.current.send(
-                    JSON.stringify({
-                      type: 'webrtc-signal',
-                      roomId: ROOM_ID,
-                      targetPeerId: peerId,
-                      signal: { sdp: tunedOffer },
-                    })
-                  );
-                } catch {}
+              if (needsRenegotiation) {
+                if (pc.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
+                  try {
+                    const offer = await pc.createOffer();
+                    const tunedSdp = preferRobustOpusSdp(offer.sdp);
+                    const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
+                    await pc.setLocalDescription(tunedOffer);
+                    wsRef.current.send(
+                      JSON.stringify({
+                        type: 'webrtc-signal',
+                        roomId: ROOM_ID,
+                        targetPeerId: peerId,
+                        signal: { sdp: tunedOffer },
+                      })
+                    );
+                  } catch {}
+                } else {
+                  pendingRenegotiationRef.current.add(peerId);
+                }
               }
             })
           );
@@ -1181,9 +1251,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
             stopLocalTrackOnUnpublish: false,
             publishDefaults: {
               simulcast: true,
-              dtx: true,
+              dtx: false,
               red: true,
-              audioPreset: { maxBitrate: 28_000 },
+              audioPreset: { maxBitrate: 40_000 },
               videoEncoding: {
                 maxBitrate: initialSpec.maxBitrate,
                 maxFramerate: videoQualityRef.current === '360p' ? 24 : 30,
@@ -1395,7 +1465,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 wsAudioPlayerRef.current?.playChunk(
                   data.senderPeerId,
                   data.pcm16,
-                  data.sr || 16000,
+                  data.sr || 24000,
                   isGlobalAudioMutedRef.current
                 );
               }
@@ -1552,16 +1622,14 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               if (signal.sdp) {
                 const isOffer = signal.sdp.type === 'offer';
                 const polite = selfPeerIdRef.current < senderId;
-                const tunedRemoteSdp = preferRobustOpusSdp(signal.sdp.sdp);
-                const remoteDesc = tunedRemoteSdp ? { type: signal.sdp.type, sdp: tunedRemoteSdp } : signal.sdp;
                 if (isOffer && pc.signalingState !== 'stable') {
                   if (!polite) return;
                   await Promise.all([
                     pc.setLocalDescription({ type: 'rollback' }),
-                    pc.setRemoteDescription(new RTCSessionDescription(remoteDesc)),
+                    pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)),
                   ]);
                 } else {
-                  await pc.setRemoteDescription(new RTCSessionDescription(remoteDesc));
+                  await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
                 }
                 await flushIceCandidates(senderId, pc);
                 if (isOffer) {
@@ -1698,9 +1766,13 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       remoteStreamsMapRef.current.clear();
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
       screenStreamRef.current?.getTracks().forEach((t) => t.stop());
-      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-        audioContextRef.current.close().catch(() => {});
-      }
+      try {
+        micAnalyserSourceRef.current?.disconnect();
+        analyserRef.current?.disconnect();
+      } catch {}
+      micAnalyserSourceRef.current = null;
+      analyserRef.current = null;
+      audioContextRef.current = null;
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
       }
@@ -1798,20 +1870,24 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     return () => clearInterval(poll);
   }, [viewMode, isVideoOn, isScreenSharing, lightMode]);
 
-  // Global mobile touch/pointer listener so AudioContext & <audio> unlock on any screen tap
+  // Global mobile touch/pointer/click listener so AudioContext & <audio> unlock reliably on iOS/Android
   useEffect(() => {
     const onUserGesture = () => {
       unlockRemoteAudio();
     };
     window.addEventListener('pointerdown', onUserGesture, { passive: true, capture: true });
-    window.addEventListener('touchstart', onUserGesture, { passive: true, capture: true });
+    window.addEventListener('touchend', onUserGesture, { passive: true, capture: true });
+    window.addEventListener('click', onUserGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', onUserGesture, { passive: true, capture: true });
     return () => {
       window.removeEventListener('pointerdown', onUserGesture, true);
-      window.removeEventListener('touchstart', onUserGesture, true);
+      window.removeEventListener('touchend', onUserGesture, true);
+      window.removeEventListener('click', onUserGesture, true);
+      window.removeEventListener('keydown', onUserGesture, true);
     };
   }, [unlockRemoteAudio]);
 
-  // Automatic 4.5s CGNAT / Symmetric-4G Relay Detection + Video/Audio RTP Packet Health Fallback
+  // Automatic 4G/CGNAT Relay Detection + Verified Audio Continuity
   useEffect(() => {
     const activeStagePeers = remotePeers.filter((p) => p.onStage !== false || p.role === 'priest');
     if (activeStagePeers.length === 0 || liveKitRoomRef.current || liveKitActive) {
@@ -1831,18 +1907,21 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       (p) => p.connectionState === 'connected' || p.connectionState === 'completed'
     );
     if (allWebRtcConnected) {
-      setWsRelayActive(false);
-      return;
+      // Short overlap avoids a silent drop while inspectMediaStats verifies RTP bytes
+      const settleTimer = window.setTimeout(() => {
+        setWsRelayActive(false);
+      }, 900);
+      return () => clearTimeout(settleTimer);
     }
 
     const timer = window.setTimeout(() => {
       setWsRelayActive(true);
-    }, 1100);
+    }, 900);
     return () => clearTimeout(timer);
   }, [remotePeers, liveKitActive]);
 
-  // Continuous RTP Stats Monitor (every 2.5s):
-  // Guarantees bidirectional audio & video relay activate IMMEDIATELY if ICE claims "connected" yet 0 RTP packets flow over 4G CGNAT!
+  // Continuous RTP Stats Monitor (every 1.5s):
+  // Activates WS audio/video relay if ICE claims "connected" yet 0 RTP packets flow over 4G CGNAT.
   useEffect(() => {
     const activeStagePeers = remotePeers.filter((p) => p.onStage !== false || p.role === 'priest');
     if (activeStagePeers.length === 0 || !wsConnected || liveKitRoomRef.current || liveKitActive) return;
@@ -1876,14 +1955,20 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
             }
           });
 
+          const hasUnmutedTrack = Boolean(
+            peer.stream?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
+          );
           const prev = inboundAudioBytesRef.current.get(peer.peerId) || { bytes: 0, stalledChecks: 0 };
-          if (inboundAudioBytes > prev.bytes) {
+          const wasFlowing = webrtcAudioFlowingRef.current.get(peer.peerId) === true;
+
+          if (inboundAudioBytes > prev.bytes && hasUnmutedTrack) {
             webrtcAudioFlowingRef.current.set(peer.peerId, true);
             inboundAudioBytesRef.current.set(peer.peerId, { bytes: inboundAudioBytes, stalledChecks: 0 });
           } else {
             const nextStalls = prev.stalledChecks + 1;
             inboundAudioBytesRef.current.set(peer.peerId, { bytes: inboundAudioBytes, stalledChecks: nextStalls });
-            if (peer.isMicOn && (inboundAudioBytes === 0 || nextStalls >= 1)) {
+            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 3;
+            if (peer.isMicOn && confirmedBroken) {
               webrtcAudioFlowingRef.current.set(peer.peerId, false);
               if (wsRef.current?.readyState === WebSocket.OPEN) {
                 wsRef.current.send(
@@ -2119,9 +2204,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 const pub = await liveKitRoomRef.current.localParticipant
                   .publishTrack(t, {
                     source: Track.Source.Microphone,
-                    dtx: true,
+                    dtx: false,
                     red: true,
-                    audioPreset: { maxBitrate: 28_000 },
+                    audioPreset: { maxBitrate: 40_000 },
                   })
                   .catch(() => null);
                 if (pub?.track?.sender) applySenderPriority(pub.track.sender, 'audio', videoQuality);
@@ -2179,6 +2264,8 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 })
               );
             } catch {}
+          } else {
+            pendingRenegotiationRef.current.add(peerId);
           }
         }
         wsMediaSenderRef.current?.ensureAudioCapture();
@@ -2210,7 +2297,11 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     }
     isMicOnRef.current = next;
     setIsMicOn(next);
-    if (!next) setMyVolume(0);
+    if (!next) {
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+      if (micBarRef.current) micBarRef.current.style.width = '0%';
+    }
     broadcastMediaState({ isMicOn: next });
   };
 
@@ -2701,7 +2792,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                     ? 'fixed inset-0 z-50 rounded-none border-amber-500 h-screen w-screen'
                     : 'relative rounded-2xl min-h-[340px] sm:min-h-[450px] lg:min-h-[520px]'
                 } ${
-                  isMicOn && myVolume > 15
+                  isMicOn && isSpeaking
                     ? 'border-emerald-400 ring-2 ring-emerald-400/50'
                     : isHandRaised
                     ? 'border-amber-400 ring-2 ring-amber-400/40'
@@ -2789,8 +2880,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                     {isMicOn && (
                       <div className="w-16 h-2 bg-stone-800 rounded-full overflow-hidden">
                         <div
+                          ref={micBarRef}
                           className="h-full bg-emerald-400 transition-all duration-75"
-                          style={{ width: `${myVolume}%` }}
+                          style={{ width: '0%' }}
                         />
                       </div>
                     )}
@@ -3139,7 +3231,11 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           </button>
 
           <button
-            onClick={() => setIsGlobalAudioMuted(!isGlobalAudioMuted)}
+            onClick={() => {
+              const nextMuted = !isGlobalAudioMuted;
+              setIsGlobalAudioMuted(nextMuted);
+              if (!nextMuted) unlockRemoteAudio();
+            }}
             className={`p-2.5 rounded-xl border transition ${
               isGlobalAudioMuted
                 ? 'bg-red-950 border-red-700 text-red-300'

@@ -2501,7 +2501,7 @@ wss.on('connection', (ws: WebSocket) => {
         });
         roomSet.forEach((client) => {
           if (client.ws !== ws) {
-            safeWsSend(client.ws, audioMsg, 'normal');
+            safeWsSend(client.ws, audioMsg, 'high');
           }
         });
       }

@@ -178,15 +178,24 @@ export default function App() {
 
     fetchCommunityEngagement().then(setEngagement).catch(() => {});
 
-    // Preload video/audio modules & ICE/SFU config silently right after initial render for instant room opening
-    const prewarmTimer = window.setTimeout(() => {
-      prewarmMediaConnection();
-      import('./components/AssemblyHall').catch(() => {});
-      import('./components/SecretConfessionRoom').catch(() => {});
-    }, 150);
+    // Defer WebRTC config prewarm until browser is completely idle after first paint
+    let prewarmTimer: number | null = null;
+    let idleHandle: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (win.requestIdleCallback) {
+      idleHandle = win.requestIdleCallback(() => prewarmMediaConnection(), { timeout: 4000 });
+    } else {
+      prewarmTimer = window.setTimeout(() => {
+        prewarmMediaConnection();
+      }, 2800);
+    }
 
     return () => {
-      clearTimeout(prewarmTimer);
+      if (prewarmTimer !== null) clearTimeout(prewarmTimer);
+      if (idleHandle !== null && win.cancelIdleCallback) win.cancelIdleCallback(idleHandle);
       unsubAuth();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

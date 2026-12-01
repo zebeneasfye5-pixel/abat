@@ -4,7 +4,13 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import './index.css';
 
-registerSW({ immediate: true });
+if (import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    window.setTimeout(() => {
+      registerSW({ immediate: false });
+    }, 3000);
+  });
+}
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>

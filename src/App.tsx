@@ -415,7 +415,7 @@ export default function App() {
 
   const handleShareSite = async () => {
     const url = window.location.origin;
-    const text = `በ"ቀሲስ ሄኖክ" የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ የቀጥታ ዙም ጉባኤ፣ የንስሐ ሚስጥር ቤት እና መንፈሳዊ ኤአይ ሊቅ ይቀላቀሉ፦ ${url}`;
+    const text = 'በ"ቀሲስ ሄኖክ" የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ የቀጥታ ዙም ጉባኤ፣ የንስሐ ሚስጥር ቤት እና መንፈሳዊ ኤአይ ሊቅ ይቀላቀሉ፦';
     try {
       if (navigator.share) {
         await navigator.share({
@@ -424,7 +424,7 @@ export default function App() {
           url,
         });
       } else {
-        await navigator.clipboard.writeText(url);
+        await navigator.clipboard.writeText(`${text}\n${url}`);
         setShareToast('የድህረገጹ ሊንክ ተቀድቷል! ለወዳጆችዎ ይላኩ።');
         setTimeout(() => setShareToast(''), 3500);
       }

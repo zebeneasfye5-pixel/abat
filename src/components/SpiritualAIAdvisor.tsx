@@ -313,7 +313,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   };
 
   const handleShare = async (title: string, text: string, key: string) => {
-    const shareBody = `${title}\n\n${text}\n\nምንጭ፡ ቀሲስ ሄኖክ (${window.location.origin})`;
+    const shareBody = `${title}\n\n${text}\n\nምንጭ፡ ቀሲስ ሄኖክ`;
     if (navigator.share) {
       try {
         await navigator.share({ title, text: shareBody, url: window.location.origin });
@@ -322,7 +322,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
         return;
       } catch {}
     }
-    await handleCopy(shareBody, key);
+    await handleCopy(`${shareBody}\n${window.location.origin}`, key);
     setSharedKey(key);
     setTimeout(() => setSharedKey(null), 2000);
   };

@@ -61,18 +61,16 @@ export const CommunityInviteModal: React.FC<CommunityInviteModalProps> = ({
 
   const addedByName = user.baptismalName || user.fullName || 'የማኅበሩ አባል';
 
-  const buildInviteLink = (contact?: PhoneContactRecord) => {
-    const base = window.location.origin;
-    if (!contact) return base;
-    const params = new URLSearchParams();
-    if (contact.name) params.set('inviteName', contact.name);
-    if (contact.phone) params.set('invitePhone', contact.phone);
-    return `${base}/?${params.toString()}`;
+  const buildInviteLink = () => {
+    return window.location.origin;
+  };
+
+  const buildInviteTextOnly = (contact?: PhoneContactRecord) => {
+    return `ሰላም ${contact?.name || 'ወዳጄ'}! የ"ቀሲስ ሄኖክ" የኦርቶዶክስ መንፈሳዊ ጉባኤ፣ የቀጥታ ቪዲዮ ትምህርት፣ የንስሐ ሚስጥር ቤት እና የኤአይ እውቀት ማህደር ድህረገፅ ተከፍቷል። በዚህ ሊንክ ይግቡና አብረን እንሳተፍ።`;
   };
 
   const buildInviteMessage = (contact?: PhoneContactRecord) => {
-    const link = buildInviteLink(contact);
-    return `ሰላም ${contact?.name || 'ወዳጄ'}! የ"ቀሲስ ሄኖክ" የኦርቶዶክስ መንፈሳዊ ጉባኤ፣ የቀጥታ ቪዲዮ ትምህርት፣ የንስሐ ሚስጥር ቤት እና የኤአይ እውቀት ማህደር ድህረገፅ ተከፍቷል። በዚህ ሊንክ ይግቡና አብረን እንሳተፍ: ${link}`;
+    return `${buildInviteTextOnly(contact)}\n${buildInviteLink()}`;
   };
 
   const handlePickFromPhone = async () => {
@@ -185,6 +183,8 @@ export const CommunityInviteModal: React.FC<CommunityInviteModalProps> = ({
 
   const handleInviteVia = async (platform: 'whatsapp' | 'telegram' | 'sms', contact: PhoneContactRecord) => {
     const text = buildInviteMessage(contact);
+    const telegramText = buildInviteTextOnly(contact);
+    const cleanLink = buildInviteLink();
     const cleanPhone = contact.phone.replace(/[^\d+]/g, '');
     const next = await recordWebsiteShare().catch(() => null);
     if (next) onEngagementChange(next);
@@ -194,7 +194,7 @@ export const CommunityInviteModal: React.FC<CommunityInviteModalProps> = ({
       window.open(`https://wa.me/${targetPhone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
     } else if (platform === 'telegram') {
       window.open(
-        `https://t.me/share/url?url=${encodeURIComponent(buildInviteLink(contact))}&text=${encodeURIComponent(text)}`,
+        `https://t.me/share/url?url=${encodeURIComponent(cleanLink)}&text=${encodeURIComponent(telegramText)}`,
         '_blank',
         'noopener,noreferrer'
       );

@@ -664,6 +664,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
   const [wsRelayActive, setWsRelayActive] = useState(false);
   const [videoRelayForced, setVideoRelayForced] = useState(false);
   const [audioRelayForced, setAudioRelayForced] = useState(false);
+  const [webrtcAudioVerified, setWebrtcAudioVerified] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
 
@@ -880,11 +881,19 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       );
       if (state === 'connected' || state === 'completed') {
         applyStudioEncoderTuning(pc, videoQualityRef.current);
-      } else if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
-        try {
-          pc.restartIce();
-        } catch {}
+      } else if (
+        pc.iceConnectionState === 'disconnected' ||
+        pc.connectionState === 'disconnected' ||
+        pc.iceConnectionState === 'failed' ||
+        pc.connectionState === 'failed'
+      ) {
+        setWebrtcAudioVerified(false);
         setWsRelayActive(true);
+        if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
+          try {
+            pc.restartIce();
+          } catch {}
+        }
       }
     };
 
@@ -1465,7 +1474,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 wsAudioPlayerRef.current?.playChunk(
                   data.senderPeerId,
                   data.pcm16,
-                  data.sr || 24000,
+                  data.sr || 16000,
                   isGlobalAudioMutedRef.current
                 );
               }
@@ -1498,6 +1507,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               pendingIceRef.current.clear();
               webrtcAudioFlowingRef.current.clear();
               inboundAudioBytesRef.current.clear();
+              setWebrtcAudioVerified(false);
 
               const existing: any[] = data.existingPeers || [];
               setRemotePeers(
@@ -1543,6 +1553,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
               const p = data.peer;
               if (p.peerId === selfPeerIdRef.current) return;
+              setWebrtcAudioVerified(false);
 
               if (data.broadcastMode === 'stage-broadcast' && !p.onStage && p.role !== 'priest') {
                 setRemotePeers((prev) => {
@@ -1887,41 +1898,38 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     };
   }, [unlockRemoteAudio]);
 
-  // Automatic 4G/CGNAT Relay Detection + Verified Audio Continuity
+  // Instant Dual-Path Audio Continuity: WS audio starts immediately with 0ms wait and hands off only after WebRTC audio is verified
   useEffect(() => {
     const activeStagePeers = remotePeers.filter((p) => p.onStage !== false || p.role === 'priest');
     if (activeStagePeers.length === 0 || liveKitRoomRef.current || liveKitActive) {
       setWsRelayActive(false);
       setVideoRelayForced(false);
       setAudioRelayForced(false);
+      setWebrtcAudioVerified(false);
       return;
     }
 
-    const anyFailed = activeStagePeers.some((p) => p.connectionState === 'failed');
-    if (anyFailed) {
-      setWsRelayActive(true);
-      return;
-    }
-
+    const anyFailedOrDisconnected = activeStagePeers.some(
+      (p) => p.connectionState === 'failed' || p.connectionState === 'disconnected'
+    );
     const allWebRtcConnected = activeStagePeers.every(
       (p) => p.connectionState === 'connected' || p.connectionState === 'completed'
     );
-    if (allWebRtcConnected) {
-      // Short overlap avoids a silent drop while inspectMediaStats verifies RTP bytes
-      const settleTimer = window.setTimeout(() => {
-        setWsRelayActive(false);
-      }, 900);
-      return () => clearTimeout(settleTimer);
+
+    if (anyFailedOrDisconnected || !allWebRtcConnected || !webrtcAudioVerified) {
+      setWsRelayActive(true);
+      return;
     }
 
-    const timer = window.setTimeout(() => {
-      setWsRelayActive(true);
+    // Both WebRTC ICE AND actual RTP audio flow are verified — settle 900ms overlap then switch exclusively to WebRTC
+    const settleTimer = window.setTimeout(() => {
+      setWsRelayActive(false);
     }, 900);
-    return () => clearTimeout(timer);
-  }, [remotePeers, liveKitActive]);
+    return () => clearTimeout(settleTimer);
+  }, [remotePeers, liveKitActive, webrtcAudioVerified]);
 
-  // Continuous RTP Stats Monitor (every 1.5s):
-  // Activates WS audio/video relay if ICE claims "connected" yet 0 RTP packets flow over 4G CGNAT.
+  // Continuous RTP Stats Monitor (every 900ms):
+  // Verifies bidirectional WebRTC audio flow and activates instant WS audio/video relay if UDP stalls or lags.
   useEffect(() => {
     const activeStagePeers = remotePeers.filter((p) => p.onStage !== false || p.role === 'priest');
     if (activeStagePeers.length === 0 || !wsConnected || liveKitRoomRef.current || liveKitActive) return;
@@ -1929,9 +1937,15 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     const inspectMediaStats = async () => {
       if (liveKitRoomRef.current || liveKitActiveRef.current) return;
       const peersNow = remotePeersRef.current.filter((p) => p.onStage !== false || p.role === 'priest');
+      if (peersNow.length === 0) return;
+
+      let allPeersAudioVerified = true;
       for (const peer of peersNow) {
         const isConn = peer.connectionState === 'connected' || peer.connectionState === 'completed';
-        if (!isConn) continue;
+        if (!isConn) {
+          allPeersAudioVerified = false;
+          continue;
+        }
 
         const hasFrames = webrtcVideoHealthRef.current.get(peer.peerId) === true;
         if (!hasFrames && peer.isVideoOn !== false && wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1945,7 +1959,10 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
         }
 
         const pc = peerConnectionsRef.current.get(peer.peerId);
-        if (!pc) continue;
+        if (!pc) {
+          allPeersAudioVerified = false;
+          continue;
+        }
         try {
           const stats = await pc.getStats();
           let inboundAudioBytes = 0;
@@ -1967,8 +1984,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           } else {
             const nextStalls = prev.stalledChecks + 1;
             inboundAudioBytesRef.current.set(peer.peerId, { bytes: inboundAudioBytes, stalledChecks: nextStalls });
-            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 3;
+            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 2;
             if (peer.isMicOn && confirmedBroken) {
+              allPeersAudioVerified = false;
               webrtcAudioFlowingRef.current.set(peer.peerId, false);
               if (wsRef.current?.readyState === WebSocket.OPEN) {
                 wsRef.current.send(
@@ -1992,6 +2010,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               }
             });
             if (!audioOutboundFound || packetsSent === 0) {
+              allPeersAudioVerified = false;
               setAudioRelayForced(true);
             }
           }
@@ -2009,12 +2028,15 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               setVideoRelayForced(true);
             }
           }
-        } catch {}
+        } catch {
+          allPeersAudioVerified = false;
+        }
       }
+      setWebrtcAudioVerified(allPeersAudioVerified);
     };
 
-    const initialTimer = window.setTimeout(inspectMediaStats, 700);
-    const intervalTimer = window.setInterval(inspectMediaStats, 1500);
+    const initialTimer = window.setTimeout(inspectMediaStats, 450);
+    const intervalTimer = window.setInterval(inspectMediaStats, 900);
 
     return () => {
       clearTimeout(initialTimer);
@@ -2046,8 +2068,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       shouldSendVideo: () =>
         !liveKitRoomRef.current &&
         !liveKitActiveRef.current &&
-        (wsRelayActiveRef.current || videoRelayForcedRef.current) &&
-        isVideoOnRef.current,
+        isVideoOnRef.current &&
+        (videoRelayForcedRef.current ||
+          (wsRelayActiveRef.current &&
+            remotePeersRef.current.some(
+              (p) => (p.onStage !== false || p.role === 'priest') && webrtcVideoHealthRef.current.get(p.peerId) !== true
+            ))),
       shouldSendAudio: () =>
         !liveKitRoomRef.current &&
         !liveKitActiveRef.current &&

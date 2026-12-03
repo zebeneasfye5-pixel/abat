@@ -126,6 +126,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
   const [wsRelayActive, setWsRelayActive] = useState(false);
   const [videoRelayForced, setVideoRelayForced] = useState(false);
   const [audioRelayForced, setAudioRelayForced] = useState(false);
+  const [webrtcAudioVerified, setWebrtcAudioVerified] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [liveKitActive, setLiveKitActive] = useState(false);
@@ -372,11 +373,19 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
         setIceState(state);
         if (state === 'connected' || state === 'completed') {
           applyEncoderParams(pc);
-        } else if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
-          try {
-            pc.restartIce();
-          } catch {}
+        } else if (
+          pc.iceConnectionState === 'disconnected' ||
+          pc.connectionState === 'disconnected' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.connectionState === 'failed'
+        ) {
+          setWebrtcAudioVerified(false);
           setWsRelayActive(true);
+          if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
+            try {
+              pc.restartIce();
+            } catch {}
+          }
         }
       };
 
@@ -853,7 +862,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 webrtcAudioFlowingRef.current &&
                 Boolean(remoteStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted));
               if (!hasVerifiedWebRtcAudio) {
-                wsAudioPlayerRef.current?.playChunk(data.senderPeerId, data.pcm16, data.sr || 24000, false);
+                wsAudioPlayerRef.current?.playChunk(data.senderPeerId, data.pcm16, data.sr || 16000, false);
               }
               return;
             }
@@ -878,6 +887,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               remoteIsMicOnRef.current = target.isMicOn !== false;
               webrtcAudioFlowingRef.current = false;
               inboundAudioStatsRef.current = { bytes: 0, stalledChecks: 0 };
+              setWebrtcAudioVerified(false);
               setRemoteUserName(target.baptismalName || target.userName);
               setRemoteIsVideoOn(target.isVideoOn !== false);
               const pc = createPC(rtcConfig, ws, target.peerId);
@@ -900,6 +910,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               remoteIsMicOnRef.current = data.peer.isMicOn !== false;
               webrtcAudioFlowingRef.current = false;
               inboundAudioStatsRef.current = { bytes: 0, stalledChecks: 0 };
+              setWebrtcAudioVerified(false);
               setRemoteUserName(data.peer.baptismalName || data.peer.userName);
               setRemoteIsVideoOn(data.peer.isVideoOn !== false);
             } else if (data.type === 'peer-media-state' && data.peerId !== selfPeerIdRef.current) {
@@ -1042,29 +1053,24 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
     };
   }, [isAuthenticated, roomId, user.id, user.fullName, user.baptismalName, user.role]);
 
-  // Automatic WebSocket Relay Fallback in 1-on-1 Confession Room with seamless overlap
+  // Instant Dual-Path Audio Continuity in 1-on-1 Confession Room:
+  // Start WS audio immediately when peer joins/connects and only settle after WebRTC RTP audio is verified
   useEffect(() => {
-    if (!isAuthenticated || !wsConnected || liveKitRoomRef.current || liveKitActive) {
+    if (!isAuthenticated || !wsConnected || !remoteUserConnected || liveKitRoomRef.current || liveKitActive) {
       setWsRelayActive(false);
       setVideoRelayForced(false);
       setAudioRelayForced(false);
+      if (!remoteUserConnected) setWebrtcAudioVerified(false);
       return;
     }
-    if (iceState === 'connected' || iceState === 'completed') {
+    if ((iceState === 'connected' || iceState === 'completed') && webrtcAudioVerified) {
       const settleTimer = window.setTimeout(() => {
         setWsRelayActive(false);
       }, 900);
       return () => clearTimeout(settleTimer);
     }
-    if (iceState === 'failed') {
-      setWsRelayActive(true);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setWsRelayActive(true);
-    }, 900);
-    return () => clearTimeout(timer);
-  }, [isAuthenticated, wsConnected, iceState, liveKitActive]);
+    setWsRelayActive(true);
+  }, [isAuthenticated, wsConnected, remoteUserConnected, iceState, liveKitActive, webrtcAudioVerified]);
 
   // Monitor decoded WebRTC video frames AND real audio RTP byte counters in Secret Room
   useEffect(() => {
@@ -1093,7 +1099,10 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
     const checkMediaStats = async () => {
       if (liveKitRoomRef.current || liveKitActiveRef.current || !wsConnected) return;
       const isConn = iceStateRef.current === 'connected' || iceStateRef.current === 'completed';
-      if (!isConn) return;
+      if (!isConn) {
+        setWebrtcAudioVerified(false);
+        return;
+      }
 
       if (
         !remoteVideoHasFramesRef.current &&
@@ -1111,6 +1120,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       }
 
       if (pcRef.current) {
+        let verifiedAudio = true;
         try {
           const stats = await pcRef.current.getStats();
           let inboundAudioBytes = 0;
@@ -1131,8 +1141,9 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           } else {
             const nextStalls = prev.stalledChecks + 1;
             inboundAudioStatsRef.current = { bytes: inboundAudioBytes, stalledChecks: nextStalls };
-            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 3;
+            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 2;
             if (remoteIsMicOnRef.current && confirmedBroken && wsRef.current?.readyState === WebSocket.OPEN && remotePeerIdRef.current) {
+              verifiedAudio = false;
               webrtcAudioFlowingRef.current = false;
               wsRef.current.send(
                 JSON.stringify({
@@ -1154,6 +1165,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               }
             });
             if (!audioFound || packetsSent === 0) {
+              verifiedAudio = false;
               setAudioRelayForced(true);
             }
           }
@@ -1171,12 +1183,15 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               setVideoRelayForced(true);
             }
           }
-        } catch {}
+        } catch {
+          verifiedAudio = false;
+        }
+        setWebrtcAudioVerified(verifiedAudio);
       }
     };
 
-    const initialStatsTimer = window.setTimeout(checkMediaStats, 700);
-    const intervalStatsTimer = window.setInterval(checkMediaStats, 1500);
+    const initialStatsTimer = window.setTimeout(checkMediaStats, 450);
+    const intervalStatsTimer = window.setInterval(checkMediaStats, 900);
 
     return () => {
       clearInterval(healthCheck);
@@ -1208,8 +1223,8 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       shouldSendVideo: () =>
         !liveKitRoomRef.current &&
         !liveKitActiveRef.current &&
-        (wsRelayActiveRef.current || videoRelayForcedRef.current) &&
-        isVideoOnRef.current,
+        isVideoOnRef.current &&
+        (videoRelayForcedRef.current || (wsRelayActiveRef.current && !remoteVideoHasFramesRef.current)),
       shouldSendAudio: () =>
         !liveKitRoomRef.current &&
         !liveKitActiveRef.current &&

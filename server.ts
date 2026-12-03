@@ -940,6 +940,8 @@ app.get('/api/webrtc-config', (_req: Request, res: Response) => {
   const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
   ];
 
   // Optional TURN relay server for strict 4G/symmetric NAT mobile networks
@@ -2121,10 +2123,10 @@ const activeRooms = new Map<string, Set<RoomClient>>();
 const roomChatHistory = new Map<string, Array<{ id: string; sender: string; text: string; time: string; isPriest?: boolean }>>();
 
 function safeWsSend(ws: WebSocket, serialized: string, priority: 'high' | 'normal' | 'low' = 'high') {
-  // Backpressure guard: prioritize audio/signaling ahead of JPEG video frames so slow 4G links never stall audio
+  // Backpressure guard: strictly prioritize audio/signaling ahead of JPEG video frames so slow 4G links never stall audio
   if (ws.readyState !== WebSocket.OPEN) return;
   const maxBuffered =
-    priority === 'high' ? 1_500_000 : priority === 'normal' ? 380_000 : 110_000;
+    priority === 'high' ? 1_500_000 : priority === 'normal' ? 380_000 : 32_000;
   if (ws.bufferedAmount < maxBuffered) {
     ws.send(serialized);
   }

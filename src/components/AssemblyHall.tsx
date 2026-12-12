@@ -13,12 +13,6 @@ import {
   Send,
   MessageSquare,
   Share2,
-  Smile,
-  Shield,
-  PhoneOff,
-  LayoutGrid,
-  Square,
-  Pin,
   RefreshCw,
   Copy,
   Check,
@@ -29,7 +23,14 @@ import {
   ArrowDownCircle,
   Sun,
   Moon,
-  Eye,
+  Armchair,
+  ZoomIn,
+  ZoomOut,
+  Layers,
+  ChevronDown,
+  ChevronUp,
+  Zap,
+  Globe,
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import {
@@ -63,6 +64,7 @@ import {
 interface AssemblyHallProps {
   user: UserProfile;
   onLeaveMeeting?: () => void;
+  onLiveCountChange?: (count: number) => void;
 }
 
 type VideoQualityPreset = '1080p' | '720p' | '360p';
@@ -124,6 +126,7 @@ interface RemotePeer {
   isHandRaised: boolean;
   isScreenSharing: boolean;
   onStage?: boolean;
+  seatNumber?: number | null;
 }
 
 interface ChatMessage {
@@ -179,148 +182,86 @@ async function applyStudioEncoderTuning(pc: RTCPeerConnection, quality: VideoQua
   }
 }
 
-interface PipCornerData {
-  label: string;
-  stream: MediaStream | null;
-  relayFrame?: string | null;
-  isVideoOn?: boolean;
-  isMicOn?: boolean;
-  mirror?: boolean;
-  lightMode?: VideoLightMode;
-  onClick?: () => void;
-}
-
-const PipCornerTile: React.FC<PipCornerData> = ({
-  label,
-  stream,
-  relayFrame,
-  isVideoOn = true,
-  isMicOn = true,
-  mirror = false,
-  lightMode = 'auto',
-  onClick,
-}) => {
-  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
-  const [hasFrames, setHasFrames] = useState(false);
-  const [detectedLight, setDetectedLight] = useState<DetectedLighting>('dim');
-
-  useEffect(() => {
-    const el = pipVideoRef.current;
-    if (!el || !stream) {
-      setHasFrames(false);
-      return;
-    }
-    if (el.srcObject !== stream) {
-      el.srcObject = stream;
-    }
-    el.defaultMuted = true;
-    el.muted = true;
-    el.play().catch(() => {});
-    const check = () => {
-      setHasFrames(Boolean(el.videoWidth > 0 && el.videoHeight > 0));
-      if (lightMode === 'auto') {
-        const luma = sampleElementBrightness(el);
-        if (luma !== null) setDetectedLight((prev) => classifyBrightness(luma, prev));
-      }
-    };
-    check();
-    const timer = window.setInterval(check, 500);
-    return () => clearInterval(timer);
-  }, [stream, lightMode]);
-
-  const showStream = Boolean(
-    stream &&
-      (hasFrames ||
-        (isVideoOn !== false && stream.getVideoTracks().some((t) => t.readyState === 'live' && !t.muted)))
-  );
-  const showRelay = Boolean(!showStream && relayFrame);
-  const filterCss = resolveVideoFilterCss(lightMode, detectedLight);
-
-  return (
-    <div
-      onClick={(e) => {
-        if (onClick) {
-          e.stopPropagation();
-          onClick();
-        }
-      }}
-      className={`absolute bottom-14 right-3 z-30 w-28 sm:w-40 h-36 sm:h-48 rounded-2xl border-2 border-amber-400/90 bg-stone-950 shadow-2xl overflow-hidden flex flex-col justify-end ${
-        onClick ? 'cursor-pointer hover:border-amber-300 transition' : 'pointer-events-none'
-      }`}
-    >
-      <video
-        ref={pipVideoRef}
-        autoPlay
-        playsInline
-        muted
-        onLoadedMetadata={() => {
-          pipVideoRef.current?.play().catch(() => {});
-          setHasFrames(Boolean(pipVideoRef.current && pipVideoRef.current.videoWidth > 0));
-        }}
-        onCanPlay={() => setHasFrames(Boolean(pipVideoRef.current && pipVideoRef.current.videoWidth > 0))}
-        onPlaying={() => setHasFrames(Boolean(pipVideoRef.current && pipVideoRef.current.videoWidth > 0))}
-        style={{ filter: filterCss }}
-        className={`absolute inset-0 w-full h-full object-cover ${
-          mirror ? 'mirror' : ''
-        } ${showStream ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
-      />
-      {showRelay && relayFrame && (
-        <img
-          src={relayFrame}
-          alt={label}
-          style={{ filter: filterCss }}
-          className="absolute inset-0 w-full h-full object-cover"
-        />
-      )}
-      {!showStream && !showRelay && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-stone-900 text-amber-200 p-2">
-          <div className="w-10 h-10 rounded-full bg-amber-950 border border-amber-500/60 flex items-center justify-center text-sm font-extrabold">
-            {(label || 'ተ').charAt(0)}
-          </div>
-        </div>
-      )}
-      <div className="relative z-10 px-2 py-1 bg-gradient-to-t from-black/95 via-black/75 to-transparent flex items-center gap-1.5">
-        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isMicOn ? 'bg-emerald-400' : 'bg-red-400'}`} />
-        <span className="text-[10px] font-extrabold text-amber-100 truncate">{label}</span>
-      </div>
-    </div>
-  );
-};
-
-// Sub-component for reliable high-res remote video/audio attachment + per-video fullscreen
-const RemoteVideoTile: React.FC<{
+// Dedicated persistent audio mount per connected peer so focusing seats or main stage never cuts voice
+const PeerAudioMount: React.FC<{
   peer: RemotePeer;
   isGlobalAudioMuted: boolean;
-  isPinned: boolean;
-  isExpanded: boolean;
-  lightMode: VideoLightMode;
-  onPin: (peerId: string) => void;
-  onToggleExpand: (peerId: string) => void;
-  onUnlockAudio?: () => void;
-  onVideoHealthChange?: (peerId: string, hasDecodedFrames: boolean) => void;
-  tallStage?: boolean;
-  pipCorner?: PipCornerData | null;
-}> = ({
-  peer,
-  isGlobalAudioMuted,
-  isPinned,
-  isExpanded,
-  lightMode,
-  onPin,
-  onToggleExpand,
-  onUnlockAudio,
-  onVideoHealthChange,
-  tallStage,
-  pipCorner,
-}) => {
-  const tileRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  onBlockedStateChange: (peerId: string, blocked: boolean) => void;
+}> = ({ peer, isGlobalAudioMuted, onBlockedStateChange }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const attachedAudioTrackIdRef = useRef<string | null>(null);
-  const [needsAudioTap, setNeedsAudioTap] = useState(false);
+  const attachedTrackIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const audioEl = audioRef.current;
+    const stream = peer.stream;
+    if (!audioEl || !stream) {
+      attachedTrackIdRef.current = null;
+      if (audioEl) audioEl.srcObject = null;
+      onBlockedStateChange(peer.peerId, false);
+      return;
+    }
+
+    const syncAudio = () => {
+      const audioTrack = stream.getAudioTracks()[0];
+      audioEl.muted = isGlobalAudioMuted;
+      audioEl.volume = 1.0;
+      if (!audioTrack) {
+        attachedTrackIdRef.current = null;
+        if (audioEl.srcObject) audioEl.srcObject = null;
+        onBlockedStateChange(peer.peerId, false);
+        return;
+      }
+      if (attachedTrackIdRef.current !== audioTrack.id || !audioEl.srcObject) {
+        attachedTrackIdRef.current = audioTrack.id;
+        audioEl.srcObject = new MediaStream([audioTrack]);
+      }
+      if (!isGlobalAudioMuted) {
+        audioEl
+          .play()
+          .then(() => onBlockedStateChange(peer.peerId, false))
+          .catch(() => onBlockedStateChange(peer.peerId, true));
+      } else {
+        onBlockedStateChange(peer.peerId, false);
+      }
+    };
+
+    syncAudio();
+    const audioTrack = stream.getAudioTracks()[0];
+    if (audioTrack) {
+      audioTrack.addEventListener('unmute', syncAudio);
+    }
+    const poll = window.setInterval(() => {
+      audioEl.muted = isGlobalAudioMuted;
+      if (!isGlobalAudioMuted && stream.getAudioTracks().length > 0 && audioEl.paused) {
+        audioEl
+          .play()
+          .then(() => onBlockedStateChange(peer.peerId, false))
+          .catch(() => {});
+      }
+    }, 550);
+
+    return () => {
+      clearInterval(poll);
+      if (audioTrack) {
+        audioTrack.removeEventListener('unmute', syncAudio);
+      }
+    };
+  }, [peer.stream, peer.peerId, isGlobalAudioMuted, onBlockedStateChange]);
+
+  return <audio ref={audioRef} autoPlay playsInline muted={isGlobalAudioMuted} className="hidden" />;
+};
+
+// Live video/relay renderer usable on both Main Stage and 24 Numbered Seats
+const LivePeerSurface: React.FC<{
+  peer: RemotePeer;
+  lightMode: VideoLightMode;
+  zoomPct?: number;
+  onVideoHealthChange?: (peerId: string, hasDecodedFrames: boolean) => void;
+  compact?: boolean;
+}> = ({ peer, lightMode, zoomPct = 100, onVideoHealthChange, compact = false }) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const [hasDecodedVideo, setHasDecodedVideo] = useState(false);
   const [hasLiveVideoTrack, setHasLiveVideoTrack] = useState(false);
-  const [hasLiveAudioTrack, setHasLiveAudioTrack] = useState(false);
   const [detectedLight, setDetectedLight] = useState<DetectedLighting>('dim');
 
   const checkVideoFrames = useCallback(() => {
@@ -337,57 +278,21 @@ const RemoteVideoTile: React.FC<{
   useEffect(() => {
     const stream = peer.stream;
     const videoEl = videoRef.current;
-    const audioEl = audioRef.current;
-
     if (!stream) {
       setHasDecodedVideo(false);
       setHasLiveVideoTrack(false);
-      setHasLiveAudioTrack(false);
-      attachedAudioTrackIdRef.current = null;
-      if (audioEl) audioEl.srcObject = null;
       onVideoHealthChange?.(peer.peerId, false);
       return;
     }
 
-    const syncAudioElement = () => {
-      if (!audioEl) return;
-      const audioTrack = stream.getAudioTracks()[0];
-      audioEl.muted = isGlobalAudioMuted;
-      audioEl.volume = 1.0;
-      if (!audioTrack) {
-        attachedAudioTrackIdRef.current = null;
-        if (audioEl.srcObject) audioEl.srcObject = null;
-        setNeedsAudioTap(false);
-        return;
-      }
-      if (attachedAudioTrackIdRef.current !== audioTrack.id || !audioEl.srcObject) {
-        attachedAudioTrackIdRef.current = audioTrack.id;
-        audioEl.srcObject = new MediaStream([audioTrack]);
-      }
-      if (!isGlobalAudioMuted) {
-        audioEl
-          .play()
-          .then(() => setNeedsAudioTap(false))
-          .catch(() => setNeedsAudioTap(true));
-      } else {
-        setNeedsAudioTap(false);
-      }
-    };
-
     const updateTrackStatus = () => {
       setHasLiveVideoTrack(stream.getVideoTracks().some((t) => t.readyState === 'live' && !t.muted));
-      setHasLiveAudioTrack(stream.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted));
     };
     updateTrackStatus();
 
-    const handleTrackUnmute = () => {
-      updateTrackStatus();
-      syncAudioElement();
-    };
-
-    const tracks = stream.getTracks();
+    const tracks = stream.getVideoTracks();
     tracks.forEach((t) => {
-      t.addEventListener('unmute', handleTrackUnmute);
+      t.addEventListener('unmute', updateTrackStatus);
       t.addEventListener('mute', updateTrackStatus);
       t.addEventListener('ended', updateTrackStatus);
     });
@@ -400,23 +305,16 @@ const RemoteVideoTile: React.FC<{
       videoEl.muted = true;
       videoEl.play().catch(() => {});
     }
-    syncAudioElement();
 
     checkVideoFrames();
-    const initialQuickCheck = window.setTimeout(checkVideoFrames, 120);
-    const healthPoll = window.setInterval(() => {
+    const t0 = window.setTimeout(checkVideoFrames, 120);
+    const poll = window.setInterval(() => {
       updateTrackStatus();
       checkVideoFrames();
       if (videoEl && videoEl.paused && stream.getVideoTracks().length > 0) {
         videoEl.play().catch(() => {});
       }
-      if (audioEl) {
-        audioEl.muted = isGlobalAudioMuted;
-        if (!isGlobalAudioMuted && stream.getAudioTracks().length > 0 && audioEl.paused) {
-          audioEl.play().then(() => setNeedsAudioTap(false)).catch(() => {});
-        }
-      }
-    }, 450);
+    }, 500);
 
     const lightPoll = window.setInterval(() => {
       if (lightMode !== 'auto') return;
@@ -425,68 +323,27 @@ const RemoteVideoTile: React.FC<{
     }, 1100);
 
     return () => {
-      clearTimeout(initialQuickCheck);
-      clearInterval(healthPoll);
+      clearTimeout(t0);
+      clearInterval(poll);
       clearInterval(lightPoll);
       tracks.forEach((t) => {
-        t.removeEventListener('unmute', handleTrackUnmute);
+        t.removeEventListener('unmute', updateTrackStatus);
         t.removeEventListener('mute', updateTrackStatus);
         t.removeEventListener('ended', updateTrackStatus);
       });
     };
-  }, [peer.stream, peer.peerId, isGlobalAudioMuted, checkVideoFrames, onVideoHealthChange, lightMode]);
+  }, [peer.stream, peer.peerId, checkVideoFrames, onVideoHealthChange, lightMode]);
 
-  const isWebRtcConnected = peer.connectionState === 'connected' || peer.connectionState === 'completed';
-  // Never hide actual decoded WebRTC video pixels behind a stale boolean flag!
   const hasWebRtcVideo = Boolean(
     peer.stream && (hasDecodedVideo || (hasLiveVideoTrack && peer.isVideoOn !== false))
   );
   const hasRelayVideo = Boolean(!hasWebRtcVideo && peer.relayFrame);
   const showVisualFeed = hasWebRtcVideo || hasRelayVideo;
-  const effectiveMicOn = peer.isMicOn || hasLiveAudioTrack;
-  const remoteFilterCss = resolveVideoFilterCss(lightMode, detectedLight);
-
-  const handleTileFullscreen = async () => {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => {});
-      if (isExpanded) onToggleExpand(peer.peerId);
-      return;
-    }
-    onToggleExpand(peer.peerId);
-    const el = tileRef.current;
-    const vid = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-    if (el?.requestFullscreen) {
-      el.requestFullscreen().catch(() => {});
-    } else if (vid?.webkitEnterFullscreen) {
-      try {
-        vid.webkitEnterFullscreen();
-      } catch {}
-    }
-  };
-
-  const isConnected = isWebRtcConnected || Boolean(peer.relayFrame);
+  const filterCss = resolveVideoFilterCss(lightMode, detectedLight);
+  const zoomStyle = zoomPct !== 100 ? { transform: `scale(${zoomPct / 100})` } : undefined;
 
   return (
-    <div
-      ref={tileRef}
-      className={`overflow-hidden bg-stone-950 border-2 transition-all shadow-2xl flex flex-col justify-between ${
-        isExpanded
-          ? 'fixed inset-0 z-50 rounded-none border-amber-500 h-screen w-screen'
-          : tallStage
-          ? 'relative rounded-2xl min-h-[420px] sm:min-h-[540px] lg:min-h-[620px]'
-          : 'relative rounded-2xl min-h-[320px] sm:min-h-[400px]'
-      } ${
-        effectiveMicOn && isConnected
-          ? 'border-emerald-500 ring-2 ring-emerald-500/40'
-          : peer.isHandRaised
-          ? 'border-amber-400 ring-2 ring-amber-400/40'
-          : 'border-stone-800'
-      }`}
-    >
-      {/* Dedicated audio element so audio plays even when camera is off or hidden on mobile browsers */}
-      <audio ref={audioRef} autoPlay playsInline muted={isGlobalAudioMuted} />
-
-      {/* Live WebRTC Video (never display:none, uses opacity-0 so stream never freezes) */}
+    <>
       <video
         ref={videoRef}
         autoPlay
@@ -498,145 +355,96 @@ const RemoteVideoTile: React.FC<{
         }}
         onLoadedData={checkVideoFrames}
         onCanPlay={checkVideoFrames}
-        onPlaying={() => {
-          checkVideoFrames();
-          if (lightMode === 'auto') {
-            const luma = sampleElementBrightness(videoRef.current);
-            if (luma !== null) setDetectedLight((prev) => classifyBrightness(luma, prev));
-          }
-        }}
+        onPlaying={checkVideoFrames}
         onResize={checkVideoFrames}
-        style={{ filter: remoteFilterCss }}
-        className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-75 ${
+        style={{ filter: filterCss, ...zoomStyle }}
+        className={`absolute inset-0 w-full h-full object-cover transition-transform duration-150 ${
           hasWebRtcVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       />
-
-      {/* Automatic 4G/CGNAT WebSocket Relay Video Fallback */}
       {hasRelayVideo && peer.relayFrame && (
         <img
           src={peer.relayFrame}
           alt={peer.baptismalName || peer.userName}
-          style={{ filter: remoteFilterCss }}
-          className="absolute inset-0 w-full h-full object-cover"
+          style={{ filter: filterCss, ...zoomStyle }}
+          className="absolute inset-0 w-full h-full object-cover transition-transform duration-150"
         />
       )}
-
       {!showVisualFeed && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-stone-900/95 text-stone-300 p-4 text-center">
-          <div className="w-16 h-16 rounded-full bg-amber-950 border-2 border-amber-500/60 flex items-center justify-center text-xl font-extrabold text-amber-200 mb-2">
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#121826] text-stone-200 p-3 text-center">
+          <div
+            className={`${
+              compact ? 'w-11 h-11 text-base' : 'w-16 h-16 text-xl'
+            } rounded-full bg-amber-950/90 border border-amber-500/50 flex items-center justify-center font-extrabold text-amber-300`}
+          >
             {(peer.baptismalName || peer.userName || 'ተ').charAt(0)}
           </div>
-          <p className="text-sm font-extrabold text-amber-200">{peer.baptismalName || peer.userName}</p>
-          <p className="text-xs text-stone-300 mt-1 max-w-xs leading-relaxed">
-            {!peer.stream && !peer.relayFrame
-              ? 'ቪዲዮና ድምፅ በመገናኘት ላይ...'
-              : peer.isVideoOn === false
-              ? effectiveMicOn
-                ? 'ካሜራ ዘግተዋል (ድምፅ ክፍት ነው) — ምስል እንዲታይ በእሳቸው ስልክ የካሜራ ቁልፍ (📹) መከፈት አለበት'
-                : 'በእሳቸው ስልክ ካሜራና ማይክ ተዘግቷል — እሳቸው ጋር «ካሜራና ማይክ ፍቀድ / ክፈት» መነካት አለበት'
-              : 'የቪዲዮ ምስል ከሌላኛው ስልክ እየተቀበለ ነው...'}
-          </p>
-        </div>
-      )}
-
-      {needsAudioTap && peer.stream && !isGlobalAudioMuted && (
-        <button
-          onClick={() => {
-            onUnlockAudio?.();
-            videoRef.current?.play().catch(() => {});
-            audioRef.current?.play().then(() => setNeedsAudioTap(false)).catch(() => {});
-          }}
-          className="absolute top-14 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 border border-emerald-300 shadow-2xl flex items-center text-white text-xs font-extrabold gap-2 animate-pulse"
-        >
-          <Volume2 className="w-4 h-4" />
-          <span>ድምፅ ለመስማት ይንኩ (Unmute)</span>
-        </button>
-      )}
-
-      {/* Top Info */}
-      <div className="relative z-10 p-3 flex items-center justify-between gap-2 bg-gradient-to-b from-black/75 via-black/30 to-transparent">
-        <div className="flex items-center gap-1.5 bg-stone-950/90 backdrop-blur-md px-3 py-1 rounded-lg border border-stone-700 text-xs text-amber-200 truncate">
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              isConnected ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
-            }`}
-          />
-          <span className="font-extrabold truncate">
-            {peer.baptismalName || peer.userName}
-            {peer.role === 'priest' ? ' (ቀሲስ)' : ''}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {peer.isHandRaised && (
-            <div className="flex items-center gap-1 bg-amber-500 text-stone-950 px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold animate-bounce shadow">
-              <Hand className="w-3 h-3" />
-              <span>ሀሳብ አለኝ</span>
-            </div>
+          {!compact && (
+            <p className="text-xs text-stone-400 mt-2 max-w-xs leading-relaxed">
+              {!peer.stream && !peer.relayFrame
+                ? 'ቪዲዮና ድምፅ በመገናኘት ላይ...'
+                : peer.isVideoOn === false
+                ? 'ካሜራ ዝግ ነው'
+                : 'ምስል በመቀበል ላይ...'}
+            </p>
           )}
-          <button
-            onClick={() => onPin(peer.peerId)}
-            className={`p-1.5 rounded-lg border transition ${
-              isPinned
-                ? 'bg-amber-600 text-stone-950 border-amber-400'
-                : 'bg-stone-900/90 text-stone-200 border-stone-700 hover:text-amber-200'
-            }`}
-            title="ዋና ስክሪን አድርግ"
-          >
-            <Pin className="w-4 h-4" />
-          </button>
-          <button
-            onClick={handleTileFullscreen}
-            className="p-1.5 rounded-lg bg-stone-900/90 text-amber-200 border border-amber-600/60 hover:bg-amber-700 hover:text-stone-950 transition"
-            title={isExpanded ? 'ሙሉ ስክሪን ዝጋ' : 'ሙሉ ስክሪን ክፈት'}
-          >
-            {isExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-          </button>
         </div>
-      </div>
-
-      {/* Bottom Info */}
-      <div className="relative z-10 p-3 flex items-center justify-between bg-gradient-to-t from-black/90 via-black/45 to-transparent text-xs">
-        <div className="flex items-center gap-2">
-          <span
-            className={`p-1.5 rounded-md border ${
-              effectiveMicOn
-                ? 'bg-emerald-950/90 border-emerald-500 text-emerald-300'
-                : 'bg-red-950/90 border-red-700 text-red-300'
-            }`}
-          >
-            {effectiveMicOn ? <Mic className="w-3.5 h-3.5 animate-pulse" /> : <MicOff className="w-3.5 h-3.5" />}
-          </span>
-          <span className="text-stone-200 font-bold">
-            {peer.isScreenSharing ? 'ስክሪን እያጋሩ ነው' : effectiveMicOn ? 'እየተናገሩ ነው' : 'ማይክ ዝግ ነው'}
-          </span>
-        </div>
-
-        <span
-          className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
-            isConnected
-              ? 'bg-emerald-950/90 text-emerald-300 border border-emerald-700/60'
-              : 'bg-amber-950/90 text-amber-300 border border-amber-700/60'
-          }`}
-        >
-          {hasWebRtcVideo ? 'ቀጥታ HD' : peer.relayFrame ? 'ቀጥታ 4G Relay' : isWebRtcConnected ? 'ቀጥታ ድምፅ' : peer.connectionState}
-        </span>
-      </div>
-
-      {/* Picture-in-Picture corner person when zoomed/expanded or in speaker stage */}
-      {pipCorner && <PipCornerTile {...pipCorner} />}
-    </div>
+      )}
+    </>
   );
 };
 
-export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting }) => {
-  const ROOM_ID = 'assembly-zoom-main';
+// Lightweight live self-preview mirror for occupied seat card when user is not currently focused on main stage
+const SelfSeatPreview: React.FC<{
+  stream: MediaStream | null;
+  isVideoOn: boolean;
+  mirror: boolean;
+  lightMode: VideoLightMode;
+  initialChar: string;
+}> = ({ stream, isVideoOn, mirror, lightMode, initialChar }) => {
+  const vidRef = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const el = vidRef.current;
+    if (!el || !stream || !isVideoOn) return;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    el.defaultMuted = true;
+    el.muted = true;
+    el.play().catch(() => {});
+  }, [stream, isVideoOn]);
 
-  const [viewMode, setViewMode] = useState<'gallery' | 'speaker'>('gallery');
-  const [activeTabPanel, setActiveTabPanel] = useState<'chat' | 'participants' | 'none'>('chat');
+  if (!stream || !isVideoOn) {
+    return (
+      <div className="absolute inset-0 flex items-center justify-center bg-[#121826]">
+        <div className="w-11 h-11 rounded-full bg-amber-950/90 border border-amber-500/60 flex items-center justify-center text-base font-extrabold text-amber-300">
+          {initialChar}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <video
+      ref={vidRef}
+      autoPlay
+      playsInline
+      muted
+      style={{ filter: resolveVideoFilterCss(lightMode, 'dim') }}
+      className={`absolute inset-0 w-full h-full object-cover ${mirror ? 'mirror' : ''}`}
+    />
+  );
+};
+
+export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountChange }) => {
+  const ROOM_ID = 'assembly-zoom-main';
+  const effectiveName = user.baptismalName || user.fullName || 'ተሳታፊ';
+  const effectiveFullName = user.fullName || user.baptismalName || 'ተሳታፊ';
+
+  const [activeTabPanel, setActiveTabPanel] = useState<'chat' | 'participants' | 'none'>('none');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [expandedTileId, setExpandedTileId] = useState<string | null>(null);
+  const [videoZoomPct, setVideoZoomPct] = useState<number>(100);
+  const [focusedStageId, setFocusedStageId] = useState<string | null>(null);
+  const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [showStageDetails, setShowStageDetails] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('720p');
@@ -647,6 +455,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
   const [broadcastMode, setBroadcastMode] = useState<'interactive-mesh' | 'stage-broadcast' | 'livekit-sfu'>('interactive-mesh');
   const [liveKitActive, setLiveKitActive] = useState(false);
   const [selfOnStage, setSelfOnStage] = useState(true);
+  const [selfSeatNumber, setSelfSeatNumber] = useState<number | null>(1);
   const [serverClientCount, setServerClientCount] = useState<number>(1);
 
   // Media state
@@ -666,23 +475,25 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
   const [audioRelayForced, setAudioRelayForced] = useState(false);
   const [webrtcAudioVerified, setWebrtcAudioVerified] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
+  const [rtcAudioBlockedPeers, setRtcAudioBlockedPeers] = useState<Record<string, boolean>>({});
   const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
 
   // Real Connected Remote Peers
   const [remotePeers, setRemotePeers] = useState<RemotePeer[]>([]);
-  const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
 
   // Chat
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [newChatText, setNewChatText] = useState('');
-  const [showReactionsMenu, setShowReactionsMenu] = useState(false);
 
   // Refs — unique per browser tab/connection so two devices on same account NEVER collide!
   const selfPeerIdRef = useRef<string>(
-    `${user.id || 'peer'}-${Math.random().toString(36).slice(2, 7)}`
+    `${user.id || 'guest'}-${Math.random().toString(36).slice(2, 7)}`
   );
-  const selfTileRef = useRef<HTMLDivElement | null>(null);
+  const selfSeatNumberRef = useRef<number | null>(1);
+  selfSeatNumberRef.current = selfSeatNumber;
+  const peerSeatMapRef = useRef<Map<string, number | null>>(new Map());
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const micBarRef = useRef<HTMLDivElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -739,6 +550,13 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
   const handlePeerVideoHealthChange = useCallback((peerId: string, hasDecodedFrames: boolean) => {
     webrtcVideoHealthRef.current.set(peerId, hasDecodedFrames);
+  }, []);
+
+  const handleAudioBlockedStateChange = useCallback((peerId: string, blocked: boolean) => {
+    setRtcAudioBlockedPeers((prev) => {
+      if (Boolean(prev[peerId]) === blocked) return prev;
+      return { ...prev, [peerId]: blocked };
+    });
   }, []);
 
   const unlockRemoteAudio = useCallback(() => {
@@ -1293,6 +1111,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                 isHandRaised: false,
                 isScreenSharing: rp.isScreenShareEnabled,
                 onStage: true,
+                seatNumber: peerSeatMapRef.current.get(rp.identity) ?? null,
               });
             });
             setRemotePeers(list);
@@ -1406,11 +1225,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               type: 'join-room',
               roomId: ROOM_ID,
               userId: selfPeerIdRef.current,
-              userName: user.fullName,
-              baptismalName: user.baptismalName || user.fullName,
-              role: user.role,
+              userName: effectiveFullName,
+              baptismalName: effectiveName,
+              role: user.role || 'attendee',
               isMicOn: isMicOnRef.current && Boolean(activeStream?.getAudioTracks().length),
               isVideoOn: Boolean(activeStream?.getVideoTracks().length),
+              seatNumber: selfSeatNumberRef.current,
             })
           );
 
@@ -1488,6 +1308,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               if (typeof data.selfOnStage === 'boolean') {
                 setSelfOnStage(data.selfOnStage);
               }
+              if (typeof data.selfSeatNumber === 'number' || data.selfSeatNumber === null) {
+                setSelfSeatNumber(data.selfSeatNumber);
+              }
               if (data.broadcastMode && !liveKitRoomRef.current) {
                 setBroadcastMode(data.broadcastMode);
               }
@@ -1510,6 +1333,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               setWebrtcAudioVerified(false);
 
               const existing: any[] = data.existingPeers || [];
+              existing.forEach((p) => {
+                if (typeof p.seatNumber === 'number') peerSeatMapRef.current.set(p.peerId, p.seatNumber);
+              });
               setRemotePeers(
                 existing.map((p) => ({
                   peerId: p.peerId,
@@ -1524,6 +1350,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                   isHandRaised: Boolean(p.isHandRaised),
                   isScreenSharing: Boolean(p.isScreenSharing),
                   onStage: p.onStage !== false,
+                  seatNumber: typeof p.seatNumber === 'number' ? p.seatNumber : null,
                 }))
               );
 
@@ -1553,6 +1380,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
               const p = data.peer;
               if (p.peerId === selfPeerIdRef.current) return;
+              if (typeof p.seatNumber === 'number') peerSeatMapRef.current.set(p.peerId, p.seatNumber);
               setWebrtcAudioVerified(false);
 
               if (data.broadcastMode === 'stage-broadcast' && !p.onStage && p.role !== 'priest') {
@@ -1573,6 +1401,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                       isHandRaised: false,
                       isScreenSharing: false,
                       onStage: false,
+                      seatNumber: typeof p.seatNumber === 'number' ? p.seatNumber : null,
                     },
                   ];
                 });
@@ -1596,6 +1425,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                     isHandRaised: Boolean(p.isHandRaised),
                     isScreenSharing: Boolean(p.isScreenSharing),
                     onStage: p.onStage !== false,
+                    seatNumber: typeof p.seatNumber === 'number' ? p.seatNumber : null,
                   },
                 ];
               });
@@ -1623,6 +1453,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                     isHandRaised: false,
                     isScreenSharing: false,
                     onStage: data.senderOnStage !== false,
+                    seatNumber: typeof data.senderSeatNumber === 'number' ? data.senderSeatNumber : null,
                   },
                 ];
               });
@@ -1666,7 +1497,14 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                   pendingIceRef.current.set(senderId, q);
                 }
               }
+            } else if (data.type === 'self-seat-updated') {
+              if (typeof data.seatNumber === 'number' || data.seatNumber === null) {
+                setSelfSeatNumber(data.seatNumber);
+              }
             } else if (data.type === 'peer-media-state') {
+              if (typeof data.seatNumber === 'number') {
+                peerSeatMapRef.current.set(data.peerId, data.seatNumber);
+              }
               setRemotePeers((prev) =>
                 prev.map((p) =>
                   p.peerId === data.peerId
@@ -1678,6 +1516,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
                         isHandRaised: data.isHandRaised,
                         isScreenSharing: data.isScreenSharing,
                         onStage: data.onStage,
+                        seatNumber: data.seatNumber !== undefined ? data.seatNumber : p.seatNumber,
                       }
                     : p
                 )
@@ -1711,6 +1550,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
               pendingIceRef.current.delete(data.peerId);
               webrtcAudioFlowingRef.current.delete(data.peerId);
               inboundAudioBytesRef.current.delete(data.peerId);
+              peerSeatMapRef.current.delete(data.peerId);
               setRemotePeers((prev) => prev.filter((p) => p.peerId !== data.peerId));
             } else if (data.type === 'assembly-chat-message') {
               setChatMessages((prev) => [
@@ -1855,14 +1695,13 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     const onFsChange = () => {
       if (!document.fullscreenElement) {
         setIsFullscreen(false);
-        setExpandedTileId(null);
       }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Keep local self-view video bound whenever viewMode switches (gallery <-> speaker) and auto-adapt day/night lighting
+  // Keep local self-view video bound when returning to stage and auto-adapt day/night lighting
   useEffect(() => {
     const stream = screenStreamRef.current || localStreamRef.current;
     if (localVideoRef.current && stream) {
@@ -1879,7 +1718,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       }
     }, 1100);
     return () => clearInterval(poll);
-  }, [viewMode, isVideoOn, isScreenSharing, lightMode]);
+  }, [focusedStageId, isVideoOn, isScreenSharing, lightMode]);
 
   // Global mobile touch/pointer/click listener so AudioContext & <audio> unlock reliably on iOS/Android
   useEffect(() => {
@@ -2101,6 +1940,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       isVideoOn: boolean;
       isHandRaised: boolean;
       isScreenSharing: boolean;
+      seatNumber: number | null;
     }>
   ) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -2111,9 +1951,15 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           isVideoOn: overrides.isVideoOn ?? isVideoOnRef.current,
           isHandRaised: overrides.isHandRaised ?? isHandRaisedRef.current,
           isScreenSharing: overrides.isScreenSharing ?? isScreenSharingRef.current,
+          ...(overrides.seatNumber !== undefined ? { seatNumber: overrides.seatNumber } : {}),
         })
       );
     }
+  };
+
+  const handleSelectSeat = (seatNum: number) => {
+    setSelfSeatNumber(seatNum);
+    broadcastMediaState({ seatNumber: seatNum });
   };
 
   const handleChangeQuality = async (nextQuality: VideoQualityPreset) => {
@@ -2495,24 +2341,23 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
   };
 
   const handleSendReaction = (emoji: string) => {
-    triggerReaction(emoji, user.baptismalName || user.fullName);
+    triggerReaction(emoji, effectiveName);
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: 'assembly-reaction',
           roomId: ROOM_ID,
           emoji,
-          sender: user.baptismalName || user.fullName,
+          sender: effectiveName,
         })
       );
     }
-    setShowReactionsMenu(false);
   };
 
   const sendChatText = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
-    const sender = user.baptismalName || user.fullName;
+    const sender = effectiveName;
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
@@ -2551,7 +2396,8 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
 
   const handleToggleFullscreen = () => {
     if (!document.fullscreenElement) {
-      meetingContainerRef.current?.requestFullscreen().catch(() => {});
+      const target = stageBoxRef.current || meetingContainerRef.current;
+      target?.requestFullscreen().catch(() => {});
       setIsFullscreen(true);
     } else {
       document.exitFullscreen().catch(() => {});
@@ -2559,168 +2405,96 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
     }
   };
 
-  const handleSwapZoomTarget = async (nextId: string) => {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => {});
-    }
-    setExpandedTileId(nextId);
-  };
-
-  const handleToggleSelfFullscreen = async () => {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => {});
-      setExpandedTileId(null);
-      return;
-    }
-    if (expandedTileId === 'self') {
-      setExpandedTileId(null);
-      return;
-    }
-    setExpandedTileId('self');
-    const el = selfTileRef.current;
-    const vid = localVideoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-    if (el?.requestFullscreen) {
-      el.requestFullscreen().catch(() => {});
-    } else if (vid?.webkitEnterFullscreen) {
-      try {
-        vid.webkitEnterFullscreen();
-      } catch {}
-    }
-  };
-
   const stageRemotePeers = remotePeers.filter((p) => p.onStage !== false || p.role === 'priest' || p.stream !== null || Boolean(p.relayFrame));
   const totalLiveParticipants = Math.max(serverClientCount, 1 + remotePeers.length);
-  const pinnedPeer = stageRemotePeers.find((p) => p.peerId === pinnedPeerId) || stageRemotePeers[0] || null;
-  const isSelfExpanded = expandedTileId === 'self';
+
+  useEffect(() => {
+    onLiveCountChange?.(totalLiveParticipants);
+  }, [totalLiveParticipants, onLiveCountChange]);
+
+  // Assign deterministic 1..24 seats for all participants so nobody overlaps
+  type SeatOccupant =
+    | { kind: 'self'; seat: number }
+    | { kind: 'peer'; seat: number; peer: RemotePeer };
+
+  const seatAssignments = new Map<number, SeatOccupant>();
+  const usedSeats = new Set<number>();
+
+  // Assign remote peers that have explicit valid server seatNumbers first
+  const unassignedPeers: RemotePeer[] = [];
+  for (const peer of remotePeers) {
+    if (typeof peer.seatNumber === 'number' && peer.seatNumber >= 1 && peer.seatNumber <= 24 && !usedSeats.has(peer.seatNumber)) {
+      usedSeats.add(peer.seatNumber);
+      seatAssignments.set(peer.seatNumber, { kind: 'peer', seat: peer.seatNumber, peer });
+    } else {
+      unassignedPeers.push(peer);
+    }
+  }
+
+  // Place local self into chosen seat or first available seat
+  let resolvedSelfSeat: number | null = null;
+  if (typeof selfSeatNumber === 'number' && selfSeatNumber >= 1 && selfSeatNumber <= 24 && !usedSeats.has(selfSeatNumber)) {
+    resolvedSelfSeat = selfSeatNumber;
+  } else {
+    for (let s = 1; s <= 24; s++) {
+      if (!usedSeats.has(s)) {
+        resolvedSelfSeat = s;
+        break;
+      }
+    }
+  }
+  if (resolvedSelfSeat !== null) {
+    usedSeats.add(resolvedSelfSeat);
+    seatAssignments.set(resolvedSelfSeat, { kind: 'self', seat: resolvedSelfSeat });
+  }
+
+  // Place any remaining peers (e.g. LiveKit peers without WS seat sync yet) into open seats
+  for (const peer of unassignedPeers) {
+    for (let s = 1; s <= 24; s++) {
+      if (!usedSeats.has(s)) {
+        usedSeats.add(s);
+        seatAssignments.set(s, { kind: 'peer', seat: s, peer });
+        break;
+      }
+    }
+  }
+
+  const occupiedSeatCount = seatAssignments.size;
+
+  // Determine who displays in the Main Video Stage window
+  const priestPeer = stageRemotePeers.find((p) => p.role === 'priest') || null;
+  const activeStagePeer: RemotePeer | null =
+    focusedStageId === 'self'
+      ? null
+      : focusedStageId
+      ? remotePeers.find((p) => p.peerId === focusedStageId) || priestPeer || stageRemotePeers[0] || null
+      : priestPeer || stageRemotePeers[0] || null;
+  const activeStageIsSelf = !activeStagePeer;
+  const activeStageSeat = activeStageIsSelf
+    ? resolvedSelfSeat
+    : Array.from(seatAssignments.values()).find((o) => o.kind === 'peer' && o.peer.peerId === activeStagePeer?.peerId)?.seat ?? null;
+
+  const anyPeerAudioBlocked = audioBlocked || Object.values(rtcAudioBlockedPeers).some(Boolean);
+  const reactionEmojis = ['❤️', '🔥', '👏', '👑', '💎', '🕊️', '🇪🇹'];
 
   return (
     <div
       ref={meetingContainerRef}
-      className="max-w-[1560px] mx-auto px-2 sm:px-4 lg:px-6 py-4 space-y-3 min-h-[calc(100vh-80px)] flex flex-col justify-between bg-stone-950"
+      className="max-w-5xl mx-auto px-3 sm:px-5 pt-3 pb-4 space-y-4"
     >
       <VideoEnhancerFilters />
-      {/* 1. TOP CONFERENCE HEADER */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-2xl bg-stone-950/90 border border-amber-800/40 backdrop-blur-md shadow-xl">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2 px-3 py-1 rounded-xl bg-red-950/80 border border-red-700/60 text-red-200 font-extrabold text-xs">
-            <span className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-            <span>ቀጥታ HD ዙም ጉባኤ</span>
-          </div>
-          <h2 className="text-base sm:text-lg font-heading font-extrabold text-amber-100">
-            የቀሲስ ሄኖክ የቀጥታ ቪዲዮ አስተምህሮ
-          </h2>
-          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-950/70 border border-emerald-700/50 text-[11px] text-emerald-300 font-bold">
-            <Sparkles className="w-3 h-3" />
-            <span>
-              {broadcastMode === 'livekit-sfu'
-                ? 'LiveKit SFU (10,000+ Ready)'
-                : broadcastMode === 'stage-broadcast'
-                ? 'Stage + Audience Anti-Congestion'
-                : 'HD 1080p · Studio 48kHz'}
-            </span>
-          </span>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Adaptive Day & Night Video Clarity Toggle */}
-          <button
-            type="button"
-            onClick={handleCycleLightMode}
-            title="የቀንና የሌሊት የቪዲዮ ብርሃን ማሻሻያ"
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold transition ${
-              lightMode === 'night' || (lightMode === 'auto' && localDetectedLight === 'dark')
-                ? 'bg-indigo-950/80 border-indigo-400/60 text-indigo-200'
-                : lightMode === 'day'
-                ? 'bg-amber-950/80 border-amber-400/60 text-amber-200'
-                : 'bg-emerald-950/70 border-emerald-600/60 text-emerald-200'
-            }`}
-          >
-            {lightMode === 'night' ? (
-              <Moon className="w-3.5 h-3.5 text-indigo-300" />
-            ) : lightMode === 'day' ? (
-              <Sun className="w-3.5 h-3.5 text-amber-300" />
-            ) : (
-              <Eye className="w-3.5 h-3.5 text-emerald-300" />
-            )}
-            <span>
-              {lightMode === 'night'
-                ? 'የሌሊት ብርሃን+'
-                : lightMode === 'day'
-                ? 'የቀን HD'
-                : localDetectedLight === 'dark'
-                ? 'ራስ-ሰር (ሌሊት+)'
-                : 'ራስ-ሰር (ቀን/ሌሊት)'}
-            </span>
-          </button>
+      {/* Persistent audio mounts for all connected remote peers (never unmounted when switching stage/seats) */}
+      {remotePeers.map((peer) => (
+        <PeerAudioMount
+          key={peer.peerId}
+          peer={peer}
+          isGlobalAudioMuted={isGlobalAudioMuted}
+          onBlockedStateChange={handleAudioBlockedStateChange}
+        />
+      ))}
 
-          {/* HD Quality Selector */}
-          <select
-            value={videoQuality}
-            onChange={(e) => handleChangeQuality(e.target.value as VideoQualityPreset)}
-            className="bg-stone-900 border border-amber-700/50 text-amber-200 text-xs font-bold rounded-lg px-2 py-1 focus:outline-none"
-            title="የቪዲዮ ጥራት ምረጥ"
-          >
-            <option value="1080p">{QUALITY_MAP['1080p'].label}</option>
-            <option value="720p">{QUALITY_MAP['720p'].label}</option>
-            <option value="360p">{QUALITY_MAP['360p'].label}</option>
-          </select>
-
-          <div
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold ${
-              wsConnected
-                ? 'bg-emerald-950/60 border-emerald-700/50 text-emerald-300'
-                : 'bg-red-950/60 border-red-700/50 text-red-300'
-            }`}
-          >
-            <Wifi className="w-3.5 h-3.5" />
-            <span>{wsConnected ? 'ሰርቨር ዝግጁ ነው' : 'በመገናኘት ላይ...'}</span>
-          </div>
-
-          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-900 border border-stone-800 text-xs text-amber-200 font-bold">
-            <Users className="w-3.5 h-3.5 text-amber-400" />
-            <span>{totalLiveParticipants} ቀጥታ ተሳታፊ</span>
-          </div>
-
-          <button
-            onClick={handleCopyInviteLink}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/50 text-amber-200 text-xs font-bold transition"
-          >
-            {linkCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{linkCopied ? 'ተቀድቷል' : 'ሊንክ ቅዳ'}</span>
-          </button>
-
-          <div className="flex items-center p-1 rounded-xl bg-stone-900 border border-stone-800">
-            <button
-              onClick={() => setViewMode('gallery')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
-                viewMode === 'gallery' ? 'bg-amber-900/80 text-amber-100' : 'text-stone-400'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">ጋለሪ</span>
-            </button>
-            <button
-              onClick={() => setViewMode('speaker')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold transition ${
-                viewMode === 'speaker' ? 'bg-amber-900/80 text-amber-100' : 'text-stone-400'
-              }`}
-            >
-              <Square className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">ስፒከር</span>
-            </button>
-          </div>
-
-          <button
-            onClick={handleToggleFullscreen}
-            title="ሙሉ ስክሪን"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-800/80 hover:bg-amber-700 border border-amber-400/70 text-white text-xs font-extrabold transition"
-          >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            <span className="hidden sm:inline">{isFullscreen ? 'ዝጋ' : 'ሙሉ ስክሪን'}</span>
-          </button>
-        </div>
-      </div>
-
+      {/* Diagnostic / Audio Unlock / Mic-Cam Permission Prompts */}
       {wsDiagnostic && (
         <div className="p-3 rounded-xl bg-red-950/85 border border-red-600/70 text-xs text-red-100 font-bold flex flex-wrap items-center justify-between gap-2.5 shadow-lg">
           <div className="flex items-center gap-2 min-w-0">
@@ -2730,14 +2504,14 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
           <button
             type="button"
             onClick={() => setWsReconnectNonce((n) => n + 1)}
-            className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-stone-950 text-xs font-extrabold transition shrink-0"
+            className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-extrabold transition shrink-0"
           >
             እንደገና አገናኝ
           </button>
         </div>
       )}
 
-      {audioBlocked && (
+      {anyPeerAudioBlocked && !isGlobalAudioMuted && (
         <div className="p-3 rounded-xl bg-emerald-950/90 border border-emerald-500 text-xs text-emerald-100 font-extrabold flex flex-wrap items-center justify-between gap-2.5 shadow-lg">
           <span>🔊 የሌሎችን ድምፅ ለመስማት የብራውዘሩን ድምፅ አንዴ ይክፈቱ</span>
           <button
@@ -2769,609 +2543,745 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLeaveMeeting
       )}
 
       {!selfOnStage && (
-        <div className="p-2.5 rounded-xl bg-stone-900/90 border border-amber-700/50 text-xs text-amber-200 font-bold flex flex-wrap items-center justify-between gap-2">
-          <span>
-            🛡️ ጉባኤው በብዙ ተሳታፊዎች እንዳይጨናነቅ በ<b>ተመልካች (Listener Stage)</b> ሁኔታ እየተከታተሉ ነው። ለመናገር <b>«እጅ አውጣ»</b> የሚለውን ይጫኑ።
-          </span>
+        <div className="p-2.5 rounded-xl bg-[#111622] border border-amber-500/40 text-xs text-amber-200 font-bold flex items-center justify-between gap-2">
+          <span>ጉባኤውን በተመልካችነት እየተከታተሉ ነው። ለመናገር የእጅ ምልክቱን ይጫኑ።</span>
         </div>
       )}
 
       {/* Floating Animated Reactions */}
-      <div className="relative overflow-visible pointer-events-none">
-        {floatingReactions.map((r) => (
-          <div
-            key={r.id}
-            className="fixed bottom-24 pointer-events-none z-50 flex items-center gap-1.5 animate-bounce"
-            style={{ left: `${r.x}%` }}
-          >
-            <span className="text-3xl filter drop-shadow-lg">{r.emoji}</span>
-            <span className="text-[11px] font-bold bg-stone-950/90 text-amber-200 px-2 py-0.5 rounded border border-amber-700/40">
-              {r.sender}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      {/* 2. MAIN ZOOM VIDEO STAGE & PARTICIPANT GRID */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 min-h-[520px]">
-        <div
-          className={`${
-            activeTabPanel !== 'none' ? 'lg:col-span-8 xl:col-span-9' : 'lg:col-span-12'
-          } flex flex-col justify-center space-y-3`}
-        >
-          {/* GALLERY VIEW (Taller cinema/portrait cards with 1080p HD clarity + individual fullscreen) */}
-          {viewMode === 'gallery' && (
+      {floatingReactions.length > 0 && (
+        <div className="relative overflow-visible pointer-events-none">
+          {floatingReactions.map((r) => (
             <div
-              className={`grid gap-3.5 w-full ${
-                stageRemotePeers.length === 0
-                  ? 'grid-cols-1 md:grid-cols-2'
-                  : stageRemotePeers.length === 1
-                  ? 'grid-cols-1 md:grid-cols-2'
-                  : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'
-              }`}
+              key={r.id}
+              className="fixed bottom-28 pointer-events-none z-50 flex items-center gap-1.5 animate-bounce"
+              style={{ left: `${r.x}%` }}
             >
-              {/* MY OWN LIVE HD VIDEO TILE */}
-              <div
-                ref={selfTileRef}
-                className={`overflow-hidden bg-stone-950 border-2 transition-all shadow-2xl flex flex-col justify-between ${
-                  isSelfExpanded
-                    ? 'fixed inset-0 z-50 rounded-none border-amber-500 h-screen w-screen'
-                    : 'relative rounded-2xl min-h-[340px] sm:min-h-[450px] lg:min-h-[520px]'
-                } ${
-                  isMicOn && isSpeaking
-                    ? 'border-emerald-400 ring-2 ring-emerald-400/50'
-                    : isHandRaised
-                    ? 'border-amber-400 ring-2 ring-amber-400/40'
-                    : 'border-amber-700/50'
-                }`}
-              >
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  onPlaying={() => {
-                    if (lightMode === 'auto') {
-                      const luma = sampleElementBrightness(localVideoRef.current);
-                      if (luma !== null) setLocalDetectedLight((prev) => classifyBrightness(luma, prev));
-                    }
-                  }}
-                  style={{ filter: resolveVideoFilterCss(lightMode, localDetectedLight) }}
-                  className={`absolute inset-0 w-full h-full object-cover ${
-                    !isScreenSharing && facingMode === 'user' ? 'mirror' : ''
-                  } ${isVideoOn || isScreenSharing ? 'block' : 'hidden'}`}
-                />
-
-                {(lightMode === 'night' || (lightMode === 'auto' && localDetectedLight === 'dark')) &&
-                  (isVideoOn || isScreenSharing) && (
-                    <div className="pointer-events-none absolute inset-0 ring-4 ring-inset ring-amber-50/20 shadow-[inset_0_0_48px_rgba(255,248,230,0.12)]" />
-                  )}
-
-                {!isVideoOn && !isScreenSharing && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-stone-900 text-stone-200 p-4 text-center space-y-3">
-                    <div className="w-16 h-16 rounded-full bg-stone-800 border-2 border-amber-600/50 flex items-center justify-center text-xl font-extrabold text-amber-200">
-                      {(user.baptismalName || user.fullName || 'እ').charAt(0)}
-                    </div>
-                    <p className="text-sm text-stone-100 font-extrabold">
-                      {user.baptismalName || user.fullName} (ካሜራ ዝግ ነው)
-                    </p>
-                    <button
-                      type="button"
-                      onClick={handleToggleVideo}
-                      disabled={requestingMedia}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 border border-emerald-400 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg transition"
-                    >
-                      <Video className="w-4 h-4" />
-                      <span>{requestingMedia ? 'በመክፈት ላይ...' : 'ካሜራ ክፈት / ፍቀድ'}</span>
-                    </button>
-                  </div>
-                )}
-
-                <div className="relative z-10 p-3 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/25 to-transparent">
-                  <div className="flex items-center gap-1.5 bg-stone-950/90 backdrop-blur-md px-3 py-1 rounded-lg border border-amber-600/50 text-xs text-amber-200 font-extrabold">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    <span>
-                      {user.baptismalName || user.fullName} (እኔ {user.role === 'priest' ? '· ቀሲስ' : ''})
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {isHandRaised && (
-                      <div className="flex items-center gap-1 bg-amber-500 text-stone-950 px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold animate-bounce shadow">
-                        <Hand className="w-3 h-3" />
-                        <span>ሀሳብ አለኝ</span>
-                      </div>
-                    )}
-                    <button
-                      onClick={handleToggleSelfFullscreen}
-                      className="p-1.5 rounded-lg bg-stone-900/90 text-amber-200 border border-amber-600/60 hover:bg-amber-700 hover:text-stone-950 transition"
-                      title={isSelfExpanded ? 'ሙሉ ስክሪን ዝጋ' : 'ሙሉ ስክሪን ክፈት'}
-                    >
-                      {isSelfExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="relative z-10 p-3 flex items-center justify-between bg-gradient-to-t from-black/90 via-black/45 to-transparent">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`p-1.5 rounded-md border ${
-                        isMicOn
-                          ? 'bg-emerald-950/90 border-emerald-500 text-emerald-300'
-                          : 'bg-red-950/90 border-red-700 text-red-300'
-                      }`}
-                    >
-                      {isMicOn ? <Mic className="w-3.5 h-3.5 animate-pulse" /> : <MicOff className="w-3.5 h-3.5" />}
-                    </span>
-                    {isMicOn && (
-                      <div className="w-16 h-2 bg-stone-800 rounded-full overflow-hidden">
-                        <div
-                          ref={micBarRef}
-                          className="h-full bg-emerald-400 transition-all duration-75"
-                          style={{ width: '0%' }}
-                        />
-                      </div>
-                    )}
-                    <span className="text-[11px] text-emerald-300 font-mono font-bold">
-                      {QUALITY_MAP[videoQuality].label}
-                    </span>
-                  </div>
-                  <button
-                    onClick={handleFlipCamera}
-                    className="p-1.5 rounded-lg bg-stone-900/90 text-stone-200 hover:text-amber-200 border border-stone-700 transition"
-                    title="ካሜራ ቀይር"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* When Self tile is zoomed/expanded, display one remote participant in the bottom-right corner */}
-                {isSelfExpanded && stageRemotePeers[0] && (
-                  <PipCornerTile
-                    label={stageRemotePeers[0].baptismalName || stageRemotePeers[0].userName}
-                    stream={stageRemotePeers[0].stream}
-                    relayFrame={stageRemotePeers[0].relayFrame}
-                    isVideoOn={stageRemotePeers[0].isVideoOn}
-                    isMicOn={stageRemotePeers[0].isMicOn}
-                    lightMode={lightMode}
-                    onClick={() => handleSwapZoomTarget(stageRemotePeers[0].peerId)}
-                  />
-                )}
-              </div>
-
-              {/* REAL REMOTE CONNECTED PEERS */}
-              {stageRemotePeers.map((peer) => (
-                <RemoteVideoTile
-                  key={peer.peerId}
-                  peer={peer}
-                  isGlobalAudioMuted={isGlobalAudioMuted}
-                  isPinned={pinnedPeerId === peer.peerId}
-                  isExpanded={expandedTileId === peer.peerId}
-                  lightMode={lightMode}
-                  onPin={(id) => {
-                    setPinnedPeerId(id);
-                    setViewMode('speaker');
-                  }}
-                  onToggleExpand={(id) => setExpandedTileId((cur) => (cur === id ? null : id))}
-                  onUnlockAudio={unlockRemoteAudio}
-                  onVideoHealthChange={handlePeerVideoHealthChange}
-                  tallStage={true}
-                  pipCorner={
-                    expandedTileId === peer.peerId
-                      ? {
-                          label: `${user.baptismalName || user.fullName} (እኔ)`,
-                          stream: screenStreamRef.current || localStreamRef.current,
-                          isVideoOn: isVideoOn || isScreenSharing,
-                          isMicOn,
-                          mirror: !isScreenSharing && facingMode === 'user',
-                          lightMode,
-                          onClick: () => handleSwapZoomTarget('self'),
-                        }
-                      : null
-                  }
-                />
-              ))}
-
-              {/* HONEST WAITING CARD */}
-              {stageRemotePeers.length === 0 && (
-                <div className="rounded-2xl bg-stone-900/50 border-2 border-dashed border-amber-800/40 min-h-[340px] sm:min-h-[450px] lg:min-h-[520px] flex flex-col items-center justify-center p-6 text-center space-y-4">
-                  <div className="w-14 h-14 rounded-full bg-amber-950/80 border border-amber-600/40 flex items-center justify-center text-amber-300">
-                    <Users className="w-7 h-7" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <p className="text-base font-heading font-extrabold text-amber-200">
-                      ሌሎች ተሳታፊዎችን በመጠባበቅ ላይ...
-                    </p>
-                    <p className="text-xs text-stone-300 max-w-xs mx-auto font-semibold">
-                      የዚህን ድህረገፅ ሊንክ ለቀሲስ ወይም ለምዕመናን ሲልኩና ሲገቡ ቪዲዮና ድምፃቸው እዚህ በከፍተኛ HD ጥራት ይታያል።
-                    </p>
-                  </div>
-                  <button
-                    onClick={handleCopyInviteLink}
-                    className="px-5 py-2.5 rounded-xl bg-amber-800 hover:bg-amber-700 border border-amber-500/70 text-white text-xs font-extrabold flex items-center gap-2 transition"
-                  >
-                    {linkCopied ? <Check className="w-4 h-4 text-emerald-300" /> : <Copy className="w-4 h-4" />}
-                    <span>{linkCopied ? 'ሊንኩ ተቀድቷል — ይላኩላቸው' : 'የመግቢያ ሊንክ ቅዳ'}</span>
-                  </button>
-                </div>
-              )}
+              <span className="text-3xl filter drop-shadow-lg">{r.emoji}</span>
+              <span className="text-[11px] font-bold bg-[#0B0F17]/95 text-amber-200 px-2 py-0.5 rounded border border-amber-500/40">
+                {r.sender}
+              </span>
             </div>
-          )}
+          ))}
+        </div>
+      )}
 
-          {/* SPEAKER VIEW (Huge Tall Stage + Fullscreen) */}
-          {viewMode === 'speaker' && (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 gap-3">
-                {pinnedPeer ? (
-                    <RemoteVideoTile
-                    peer={pinnedPeer}
-                    isGlobalAudioMuted={isGlobalAudioMuted}
-                    isPinned={true}
-                    isExpanded={expandedTileId === pinnedPeer.peerId}
-                    lightMode={lightMode}
-                    onPin={() => setViewMode('gallery')}
-                    onToggleExpand={(id) => setExpandedTileId((cur) => (cur === id ? null : id))}
-                    onUnlockAudio={unlockRemoteAudio}
-                    onVideoHealthChange={handlePeerVideoHealthChange}
-                    tallStage={true}
-                    pipCorner={{
-                      label: `${user.baptismalName || user.fullName} (እኔ)`,
-                      stream: screenStreamRef.current || localStreamRef.current,
-                      isVideoOn: isVideoOn || isScreenSharing,
-                      isMicOn,
-                      mirror: !isScreenSharing && facingMode === 'user',
-                      lightMode,
-                      onClick: () => handleSwapZoomTarget('self'),
-                    }}
-                  />
-                ) : (
-                  <div className="p-8 rounded-2xl bg-stone-900/60 border border-amber-800/40 text-center space-y-3 min-h-[420px] flex flex-col items-center justify-center">
-                    <p className="text-base text-amber-200 font-extrabold">ሌላ ተናጋሪ ገና አልተቀላቀለም</p>
-                    <button
-                      onClick={() => setViewMode('gallery')}
-                      className="px-5 py-2 rounded-xl bg-amber-800 text-white text-xs font-extrabold"
-                    >
-                      ወደ ጋለሪ ተመለስ
-                    </button>
-                  </div>
-                )}
-              </div>
+      {/* 1. MAIN VIDEO STAGE CARD (Matches Reference Screenshot 2) */}
+      <section className="rounded-2xl bg-[#0D111A] border border-amber-500/40 p-3.5 sm:p-5 space-y-3.5 shadow-2xl">
+        {/* Stage Title Row */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span className="w-1.5 h-6 rounded-full bg-amber-500 shrink-0" />
+            <h2 className="text-base sm:text-xl font-heading font-extrabold text-amber-400 leading-snug">
+              የቀሲስ ሄኖክ የቀጥታ ቪዲዮ ጉባኤ
+            </h2>
+          </div>
 
-              <div className="flex items-center gap-3 overflow-x-auto pb-2">
-                {stageRemotePeers
-                  .filter((p) => p.peerId !== pinnedPeer?.peerId)
-                  .map((p) => (
-                    <div
-                      key={p.peerId}
-                      onClick={() => setPinnedPeerId(p.peerId)}
-                      className="w-52 shrink-0 cursor-pointer"
-                    >
-                      <RemoteVideoTile
-                        peer={p}
-                        isGlobalAudioMuted={isGlobalAudioMuted}
-                        isPinned={false}
-                        isExpanded={expandedTileId === p.peerId}
-                        lightMode={lightMode}
-                        onPin={(id) => setPinnedPeerId(id)}
-                        onToggleExpand={(id) => setExpandedTileId((cur) => (cur === id ? null : id))}
-                        onUnlockAudio={unlockRemoteAudio}
-                        onVideoHealthChange={handlePeerVideoHealthChange}
-                      />
-                    </div>
-                  ))}
-              </div>
-            </div>
-          )}
+          <div className="hidden sm:flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                const nextMuted = !isGlobalAudioMuted;
+                setIsGlobalAudioMuted(nextMuted);
+                if (!nextMuted) unlockRemoteAudio();
+              }}
+              className={`px-2.5 py-1.5 rounded-lg border font-bold inline-flex items-center gap-1.5 transition ${
+                isGlobalAudioMuted
+                  ? 'bg-red-950/80 border-red-600/70 text-red-200'
+                  : 'bg-[#131926] border-slate-700/70 text-slate-200 hover:border-amber-500/50'
+              }`}
+              title={isGlobalAudioMuted ? 'የተሳታፊዎችን ድምፅ ክፈት' : 'የተሳታፊዎችን ድምፅ ዝጋ'}
+            >
+              {isGlobalAudioMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5 text-amber-400" />}
+              <span>{isGlobalAudioMuted ? 'ድምፅ ዝግ ነው' : 'ድምፅ ክፍት ነው'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyInviteLink}
+              className="px-2.5 py-1.5 rounded-lg bg-[#131926] hover:bg-[#192133] border border-slate-700/70 text-amber-300 font-bold inline-flex items-center gap-1.5 transition"
+            >
+              {linkCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{linkCopied ? 'ተቀድቷል' : 'ሊንክ ቅዳ'}</span>
+            </button>
+          </div>
         </div>
 
-        {/* 3. RIGHT SIDE PANEL: LIVE CHAT & REAL PARTICIPANTS ROSTER WITH STAGE CONTROL */}
-        {activeTabPanel !== 'none' && (
-          <div className="lg:col-span-4 xl:col-span-3 flex flex-col h-[520px] rounded-2xl bg-stone-950/90 border border-amber-900/40 overflow-hidden shadow-2xl">
-            <div className="flex items-center justify-between p-2.5 bg-stone-900 border-b border-stone-800">
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setActiveTabPanel('chat')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition ${
-                    activeTabPanel === 'chat'
-                      ? 'bg-amber-950 text-amber-200 border border-amber-700/60'
-                      : 'text-stone-400 hover:text-stone-200'
-                  }`}
-                >
-                  የቀጥታ ቻት
-                </button>
-                <button
-                  onClick={() => setActiveTabPanel('participants')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition ${
-                    activeTabPanel === 'participants'
-                      ? 'bg-amber-950 text-amber-200 border border-amber-700/60'
-                      : 'text-stone-400 hover:text-stone-200'
-                  }`}
-                >
-                  ተሳታፊዎች ({totalLiveParticipants})
-                </button>
-              </div>
+        {/* Media Controls Toolbar (Expand, Zoom - 100% + 100%, Auto HD, Layers, Hand, Chevron) */}
+        <div className="space-y-2 relative">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Amber Fullscreen / Expand Button */}
+            <button
+              type="button"
+              onClick={handleToggleFullscreen}
+              title={isFullscreen ? 'ሙሉ ስክሪን ዝጋ' : 'ሙሉ ስክሪን ክፈት'}
+              className="w-10 h-10 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 flex items-center justify-center shadow-lg transition shrink-0"
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+
+            {/* Zoom Scale Control Pill (- 100% + 100%) */}
+            <div className="inline-flex items-center gap-2 sm:gap-2.5 px-3 py-1.5 rounded-full bg-[#131926] border border-slate-700/70 text-xs font-bold">
               <button
-                onClick={() => setActiveTabPanel('none')}
-                className="text-stone-400 hover:text-stone-200 p-1 rounded font-bold"
+                type="button"
+                onClick={() => setVideoZoomPct((z) => Math.max(50, z - 25))}
+                title="አሳንስ (Zoom Out)"
+                className="inline-flex items-center gap-0.5 text-slate-200 hover:text-amber-400 p-0.5 transition"
               >
-                ✕
+                <ZoomOut className="w-4 h-4" />
+                <span>-</span>
+              </button>
+              <span className="text-amber-400 tabular-nums min-w-[38px] text-center">{videoZoomPct}%</span>
+              <button
+                type="button"
+                onClick={() => setVideoZoomPct((z) => Math.min(200, z + 25))}
+                title="አጉላ (Zoom In)"
+                className="inline-flex items-center gap-0.5 text-slate-200 hover:text-amber-400 p-0.5 transition"
+              >
+                <ZoomIn className="w-4 h-4" />
+                <span>+</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setVideoZoomPct(100)}
+                title="ወደ 100% መልስ"
+                className="text-slate-100 hover:text-amber-300 tabular-nums pl-2 border-l border-slate-700/80 transition"
+              >
+                100%
               </button>
             </div>
 
-            {activeTabPanel === 'chat' && (
-              <div className="flex-1 flex flex-col justify-between overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-                  {chatMessages.length === 0 && (
-                    <p className="text-xs text-stone-400 text-center py-8 font-bold">
-                      መልእክቶችዎ ለሁሉም የጉባኤው ተሳታፊዎች በቀጥታ ይታያሉ።
-                    </p>
-                  )}
-                  {chatMessages.map((msg) => (
-                    <div
-                      key={msg.id}
-                      className={`p-2.5 rounded-xl border text-xs space-y-1 ${
-                        msg.isPriest
-                          ? 'bg-amber-950/60 border-amber-600/50 text-amber-100'
-                          : 'bg-stone-900/80 border-stone-800 text-stone-100'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className={`font-extrabold ${msg.isPriest ? 'text-amber-300' : 'text-stone-200'}`}>
-                          {msg.sender}
-                        </span>
-                        <span className="text-[10px] text-stone-400 font-mono">{msg.time}</span>
-                      </div>
-                      <p className="leading-relaxed font-semibold">{msg.text}</p>
-                    </div>
-                  ))}
-                  <div ref={chatBottomRef} />
-                </div>
+            {/* Auto HD / Day-Night Clarity Button */}
+            <button
+              type="button"
+              onClick={handleCycleLightMode}
+              title="የቀንና የሌሊት የቪዲዮ ብርሃን ማሻሻያ"
+              className={`h-10 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition ${
+                lightMode === 'night' || (lightMode === 'auto' && localDetectedLight === 'dark')
+                  ? 'bg-indigo-950/70 border-indigo-500/60 text-indigo-200'
+                  : lightMode === 'day'
+                  ? 'bg-amber-950/70 border-amber-500/60 text-amber-200'
+                  : 'bg-emerald-950/60 border-emerald-600/60 text-emerald-300'
+              }`}
+            >
+              {lightMode === 'night' ? (
+                <Moon className="w-3.5 h-3.5 text-indigo-300" />
+              ) : lightMode === 'day' ? (
+                <Sun className="w-3.5 h-3.5 text-amber-300" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+              )}
+              <span className="whitespace-nowrap">
+                {lightMode === 'night' ? 'Night+' : lightMode === 'day' ? 'Day HD' : 'Auto HD'}
+              </span>
+            </button>
 
-                <div className="p-2 bg-stone-900/80 border-t border-stone-800 flex gap-1.5 overflow-x-auto text-[11px]">
-                  {['አሜን!', 'ቃለ ሕይወት ያሰማልን', 'አባታችን ይባርኩን', 'ጸልዩልን'].map((phrase) => (
-                    <button
-                      key={phrase}
-                      onClick={() => sendChatText(phrase)}
-                      className="px-2.5 py-1 rounded bg-stone-950 border border-stone-800 hover:border-amber-600/50 text-amber-200 font-bold whitespace-nowrap transition"
-                    >
-                      {phrase}
-                    </button>
-                  ))}
-                </div>
+            {/* Quality & Tools Menu Button */}
+            <button
+              type="button"
+              onClick={() => setShowQualityMenu((v) => !v)}
+              title="የቪዲዮ ጥራት እና ተጨማሪ"
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center transition ${
+                showQualityMenu
+                  ? 'bg-amber-950/80 border-amber-500 text-amber-300'
+                  : 'bg-[#131926] border-slate-700/70 text-slate-200 hover:border-amber-500/50'
+              }`}
+            >
+              <Layers className="w-4 h-4" />
+            </button>
 
-                <form onSubmit={handleSendMessage} className="p-2.5 bg-stone-950 border-t border-stone-800 flex gap-2">
-                  <input
-                    type="text"
-                    value={newChatText}
-                    onChange={(e) => setNewChatText(e.target.value)}
-                    placeholder="ሀሳብ ወይም ጥያቄ ይጻፉ..."
-                    className="flex-1 bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-xs text-stone-100 placeholder-stone-500 focus:outline-none focus:border-amber-500"
-                  />
-                  <button
-                    type="submit"
-                    className="p-2.5 rounded-xl bg-amber-700 hover:bg-amber-600 text-white transition shadow"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
+            {/* Raise Hand Button */}
+            <button
+              type="button"
+              onClick={handleToggleHand}
+              title={isHandRaised ? 'እጅ አውርድ' : 'እጅ አውጣ'}
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center transition ${
+                isHandRaised
+                  ? 'bg-amber-500 border-amber-300 text-stone-950 animate-bounce'
+                  : 'bg-[#131926] border-slate-700/70 text-slate-200 hover:border-amber-500/50'
+              }`}
+            >
+              <Hand className="w-4 h-4" />
+            </button>
+
+            {/* Collapse / Expand Details Toggle */}
+            <button
+              type="button"
+              onClick={() => setShowStageDetails((v) => !v)}
+              title="ተጨማሪ የጉባኤ መሳሪያዎች"
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center transition ${
+                showStageDetails
+                  ? 'bg-amber-950/80 border-amber-500 text-amber-300'
+                  : 'bg-[#131926] border-slate-700/70 text-slate-200 hover:border-amber-500/50'
+              }`}
+            >
+              {showStageDetails ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+          </div>
+
+          {/* Quality / Share / Hymn Popover */}
+          {showQualityMenu && (
+            <div className="p-3 rounded-xl bg-[#0B0F17] border border-amber-500/40 shadow-2xl flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-400 font-bold">ጥራት:</span>
+              {(['1080p', '720p', '360p'] as VideoQualityPreset[]).map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => {
+                    handleChangeQuality(q);
+                    setShowQualityMenu(false);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg font-bold border transition ${
+                    videoQuality === q
+                      ? 'bg-amber-500 text-stone-950 border-amber-400'
+                      : 'bg-[#131926] text-slate-200 border-slate-700 hover:border-amber-500/50'
+                  }`}
+                >
+                  {q}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={handleToggleScreenShare}
+                className={`px-2.5 py-1.5 rounded-lg font-bold border inline-flex items-center gap-1 transition ${
+                  isScreenSharing
+                    ? 'bg-emerald-950 text-emerald-200 border-emerald-500'
+                    : 'bg-[#131926] text-slate-200 border-slate-700'
+                }`}
+              >
+                <Share2 className="w-3.5 h-3.5 text-amber-400" />
+                <span>{isScreenSharing ? 'ማጋራት አቁም' : 'ስክሪን አጋራ'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleSpiritualHymn((playing) => setAudioHymnPlaying(playing))}
+                className={`px-2.5 py-1.5 rounded-lg font-bold border inline-flex items-center gap-1 transition ${
+                  audioHymnPlaying
+                    ? 'bg-amber-950 border-amber-500 text-amber-200'
+                    : 'bg-[#131926] border-slate-700 text-slate-200'
+                }`}
+              >
+                <Volume2 className="w-3.5 h-3.5 text-amber-400" />
+                <span>{audioHymnPlaying ? 'የበገና ዜማ በርቷል' : 'የበገና ዜማ'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Expandable Stage Diagnostics / Mobile Link / Volume Controls */}
+          {showStageDetails && (
+            <div className="p-3 rounded-xl bg-[#0B0F17] border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-bold ${
+                    wsConnected
+                      ? 'bg-emerald-950/60 border-emerald-700/50 text-emerald-300'
+                      : 'bg-red-950/60 border-red-700/50 text-red-300'
+                  }`}
+                >
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span>{wsConnected ? 'ሰርቨር ተገናኝቷል' : 'በመገናኘት ላይ...'}</span>
+                </span>
+                <span className="px-2.5 py-1 rounded-lg bg-[#131926] border border-slate-700/70 text-amber-300 font-bold">
+                  {broadcastMode === 'livekit-sfu' ? 'LiveKit SFU' : `${QUALITY_MAP[videoQuality].label}`}
+                </span>
               </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextMuted = !isGlobalAudioMuted;
+                    setIsGlobalAudioMuted(nextMuted);
+                    if (!nextMuted) unlockRemoteAudio();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#131926] border border-slate-700 text-slate-200 font-bold inline-flex items-center gap-1"
+                >
+                  {isGlobalAudioMuted ? <VolumeX className="w-3.5 h-3.5 text-red-400" /> : <Volume2 className="w-3.5 h-3.5 text-amber-400" />}
+                  <span>{isGlobalAudioMuted ? 'ድምፅ ክፈት' : 'ድምፅ ዝጋ'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyInviteLink}
+                  className="px-2.5 py-1 rounded-lg bg-[#131926] border border-slate-700 text-amber-300 font-bold inline-flex items-center gap-1"
+                >
+                  {linkCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{linkCopied ? 'ተቀድቷል' : 'ሊንክ ቅዳ'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Main Video Stage Window */}
+        <div
+          ref={stageBoxRef}
+          className="relative w-full h-[360px] sm:h-[460px] lg:h-[520px] rounded-2xl border border-amber-500/50 bg-[#151B28] overflow-hidden shadow-inner"
+        >
+          {/* Always keep localVideoRef mounted so WebRTC/WS streams stay uninterrupted */}
+          <video
+            ref={localVideoRef}
+            autoPlay
+            playsInline
+            muted
+            onPlaying={() => {
+              if (lightMode === 'auto') {
+                const luma = sampleElementBrightness(localVideoRef.current);
+                if (luma !== null) setLocalDetectedLight((prev) => classifyBrightness(luma, prev));
+              }
+            }}
+            style={{
+              filter: resolveVideoFilterCss(lightMode, localDetectedLight),
+              transform: activeStageIsSelf && videoZoomPct !== 100 ? `scale(${videoZoomPct / 100})` : undefined,
+            }}
+            className={`absolute inset-0 w-full h-full object-cover transition-transform duration-150 ${
+              !isScreenSharing && facingMode === 'user' ? 'mirror' : ''
+            } ${activeStageIsSelf && (isVideoOn || isScreenSharing) ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+          />
+
+          {/* Self camera-off placeholder */}
+          {activeStageIsSelf && !isVideoOn && !isScreenSharing && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#121826] text-stone-200 p-4 text-center space-y-3">
+              <div className="w-16 h-16 rounded-full bg-amber-950 border border-amber-500/60 flex items-center justify-center text-xl font-extrabold text-amber-300">
+                {effectiveName.charAt(0)}
+              </div>
+              <p className="text-sm text-stone-200 font-bold">{effectiveName} (ካሜራ ዝግ ነው)</p>
+              <button
+                type="button"
+                onClick={handleToggleVideo}
+                disabled={requestingMedia}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg transition"
+              >
+                <Video className="w-4 h-4" />
+                <span>{requestingMedia ? 'በመክፈት ላይ...' : 'ካሜራ ክፈት'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Remote focused stage video when a remote peer is on stage */}
+          {!activeStageIsSelf && activeStagePeer && (
+            <LivePeerSurface
+              peer={activeStagePeer}
+              lightMode={lightMode}
+              zoomPct={videoZoomPct}
+              onVideoHealthChange={handlePeerVideoHealthChange}
+            />
+          )}
+
+          {/* Night clarity subtle glow overlay */}
+          {(lightMode === 'night' || (lightMode === 'auto' && localDetectedLight === 'dark')) &&
+            ((activeStageIsSelf && (isVideoOn || isScreenSharing)) || !activeStageIsSelf) && (
+              <div className="pointer-events-none absolute inset-0 ring-4 ring-inset ring-amber-50/15 shadow-[inset_0_0_48px_rgba(255,248,230,0.1)]" />
             )}
 
-            {activeTabPanel === 'participants' && (
-              <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-800/40 flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2">
-                    <div className="w-7 h-7 rounded-full bg-amber-500 text-stone-950 font-extrabold flex items-center justify-center text-xs">
-                      {(user.baptismalName || user.fullName || 'እ').charAt(0)}
-                    </div>
-                    <div>
-                      <p className="font-extrabold text-amber-200">{user.baptismalName || user.fullName} (እኔ)</p>
-                      <p className="text-[10px] text-stone-300 font-bold">
-                        {user.role === 'priest' ? 'ቀሲስ / አስተማሪ' : selfOnStage ? 'መድረክ ላይ' : 'ተመልካች'}
-                      </p>
-                    </div>
+          {/* Top-Left Compact Name Badge (matching screenshot) */}
+          <div className="absolute top-3 left-3 z-20 flex items-center gap-2">
+            <div className="px-3 py-1 rounded-lg bg-[#080B12]/85 backdrop-blur-sm border border-amber-500/45 text-xs font-extrabold text-amber-300 flex items-center gap-1.5 shadow">
+              <span>
+                {activeStageIsSelf
+                  ? effectiveName
+                  : `${activeStagePeer?.baptismalName || activeStagePeer?.userName}${
+                      activeStagePeer?.role === 'priest' ? ' (ቀሲስ)' : ''
+                    }`}
+              </span>
+              {activeStageSeat && (
+                <span className="text-[11px] text-slate-300 font-mono tabular-nums">#{activeStageSeat}</span>
+              )}
+            </div>
+
+            {((activeStageIsSelf && isHandRaised) || (!activeStageIsSelf && activeStagePeer?.isHandRaised)) && (
+              <div className="px-2 py-1 rounded-lg bg-amber-500 text-stone-950 text-[11px] font-extrabold flex items-center gap-1 shadow">
+                <Hand className="w-3 h-3" />
+                <span>ሀሳብ</span>
+              </div>
+            )}
+          </div>
+
+          {/* Top-Right Quick Swap back to Self when viewing a remote peer */}
+          {!activeStageIsSelf && (
+            <button
+              type="button"
+              onClick={() => setFocusedStageId('self')}
+              className="absolute top-3 right-3 z-20 px-2.5 py-1 rounded-lg bg-[#080B12]/85 border border-slate-700/80 hover:border-amber-500/60 text-[11px] font-bold text-slate-200 hover:text-amber-300 transition"
+            >
+              ራሴን አሳይ
+            </button>
+          )}
+
+          {/* Live Mic Meter Subtle Indicator above Dock */}
+          {isMicOn && (
+            <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-20 w-24 h-1 bg-[#080B12]/70 rounded-full overflow-hidden">
+              <div ref={micBarRef} className="h-full bg-amber-400 transition-all duration-75" style={{ width: '0%' }} />
+            </div>
+          )}
+
+          {/* Bottom-Center Floating 3-Button Media Dock (Mic, Camera, Switch Camera — matches Screenshot 2) */}
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 p-1.5 rounded-2xl bg-[#080B12]/85 backdrop-blur-md border border-slate-700/70 flex items-center gap-2.5 shadow-2xl">
+            <button
+              type="button"
+              onClick={handleToggleMic}
+              title={isMicOn ? 'ማይክ ዝጋ' : 'ማይክ ክፈት'}
+              className={`w-12 h-11 rounded-xl flex items-center justify-center transition shadow ${
+                isMicOn
+                  ? 'bg-amber-500 hover:bg-amber-400 text-stone-950'
+                  : 'bg-[#161D2B] hover:bg-[#1E2738] border border-red-700/60 text-red-400'
+              }`}
+            >
+              {isMicOn ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleVideo}
+              title={isVideoOn ? 'ካሜራ ዝጋ' : 'ካሜራ ክፈት'}
+              className={`w-12 h-11 rounded-xl flex items-center justify-center transition shadow ${
+                isVideoOn
+                  ? 'bg-amber-500 hover:bg-amber-400 text-stone-950'
+                  : 'bg-[#161D2B] hover:bg-[#1E2738] border border-red-700/60 text-red-400'
+              }`}
+            >
+              {isVideoOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleFlipCamera}
+              title="ካሜራ ቀይር (ፊት / ኋላ)"
+              className="w-12 h-11 rounded-xl bg-[#161D2B] hover:bg-[#1E2738] border border-slate-700/80 text-amber-400 flex items-center justify-center transition shadow"
+            >
+              <RefreshCw className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Live Reactions Strip (Matches Reference Screenshot 2) */}
+        <div className="rounded-2xl bg-[#080B12] border border-slate-800/90 p-3.5 space-y-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-400">
+            <Zap className="w-4 h-4 shrink-0" />
+            <span>የቀጥታ ስሜት (Reactions):-</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {reactionEmojis.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                onClick={() => handleSendReaction(emoji)}
+                className="w-11 h-11 rounded-xl bg-[#131926] hover:bg-amber-950/70 border border-slate-700/70 hover:border-amber-500/60 text-xl flex items-center justify-center transition active:scale-90"
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* 2. 24 NUMBERED HALL SEATS SECTION (Matches Reference Screenshots 1 & 3) */}
+      <section className="rounded-2xl bg-[#0D111A] border border-slate-800/90 p-4 sm:p-5 space-y-4 shadow-xl">
+        <div className="space-y-1.5 pb-3 border-b border-slate-800/80">
+          <div className="flex items-center gap-2.5">
+            <Armchair className="w-5 h-5 text-amber-400 shrink-0" />
+            <h3 className="text-base sm:text-lg font-heading font-extrabold text-slate-100">
+              የአዳራሹ የተራ ቁጥር ወንበሮች
+            </h3>
+          </div>
+          <p className="text-xs sm:text-sm text-slate-300 font-semibold">
+            የተያዙ ወንበሮች:{' '}
+            <span className="text-amber-400 font-extrabold tabular-nums">{occupiedSeatCount}</span> / 24
+          </p>
+        </div>
+
+        {/* 24 Interactive Numbered Seat Cards */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+          {Array.from({ length: 24 }, (_, idx) => idx + 1).map((seatNum) => {
+            const occupant = seatAssignments.get(seatNum);
+            const isSeatOnMainStage =
+              occupant?.kind === 'self'
+                ? activeStageIsSelf
+                : occupant?.kind === 'peer' && activeStagePeer?.peerId === occupant.peer.peerId;
+
+            if (!occupant) {
+              return (
+                <button
+                  key={seatNum}
+                  type="button"
+                  onClick={() => handleSelectSeat(seatNum)}
+                  title={`ወንበር ${seatNum} ይያዙ`}
+                  className="min-h-[144px] sm:min-h-[156px] rounded-2xl bg-[#080B12] hover:bg-[#101624] border border-slate-800/85 hover:border-amber-500/50 transition relative flex items-center justify-center group text-left"
+                >
+                  <span className="absolute top-3 left-3.5 text-sm font-bold text-amber-400 tabular-nums">
+                    {seatNum}
+                  </span>
+                  <div className="w-14 h-14 rounded-full border border-dashed border-slate-700/80 group-hover:border-amber-500/60 flex items-center justify-center text-amber-400 transition">
+                    <Armchair className="w-6 h-6" />
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    {isHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400 animate-bounce" />}
-                    {isMicOn ? <Mic className="w-3.5 h-3.5 text-emerald-400" /> : <MicOff className="w-3.5 h-3.5 text-red-400" />}
+                </button>
+              );
+            }
+
+            if (occupant.kind === 'self') {
+              return (
+                <button
+                  key={seatNum}
+                  type="button"
+                  onClick={() => setFocusedStageId('self')}
+                  className={`min-h-[144px] sm:min-h-[156px] rounded-2xl overflow-hidden relative text-left bg-[#111725] border transition ${
+                    isSpeaking
+                      ? 'border-emerald-400 ring-1 ring-emerald-400/60'
+                      : isSeatOnMainStage
+                      ? 'border-amber-400 ring-1 ring-amber-400/50'
+                      : 'border-amber-600/50 hover:border-amber-400'
+                  }`}
+                >
+                  <SelfSeatPreview
+                    stream={screenStreamRef.current || localStreamRef.current}
+                    isVideoOn={isVideoOn || isScreenSharing}
+                    mirror={!isScreenSharing && facingMode === 'user'}
+                    lightMode={lightMode}
+                    initialChar={effectiveName.charAt(0)}
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/45 pointer-events-none" />
+                  <span className="absolute top-2.5 left-3 z-10 text-xs font-extrabold text-amber-400 tabular-nums bg-[#080B12]/75 px-1.5 py-0.5 rounded">
+                    {seatNum}
+                  </span>
+                  <span
+                    className={`absolute top-2.5 right-2.5 z-10 p-1 rounded-md ${
+                      isMicOn ? 'bg-emerald-950/85 text-emerald-300' : 'bg-red-950/85 text-red-300'
+                    }`}
+                  >
+                    {isMicOn ? <Mic className="w-3 h-3" /> : <MicOff className="w-3 h-3" />}
+                  </span>
+                  <div className="absolute bottom-2 inset-x-2.5 z-10 flex items-center justify-between gap-1">
+                    <span className="text-[11px] font-extrabold text-amber-200 truncate">
+                      {effectiveName} (እኔ)
+                    </span>
+                  </div>
+                </button>
+              );
+            }
+
+            const peer = occupant.peer;
+            return (
+              <button
+                key={seatNum}
+                type="button"
+                onClick={() => setFocusedStageId(peer.peerId)}
+                className={`min-h-[144px] sm:min-h-[156px] rounded-2xl overflow-hidden relative text-left bg-[#111725] border transition ${
+                  isSeatOnMainStage
+                    ? 'border-amber-400 ring-1 ring-amber-400/50'
+                    : peer.isMicOn
+                    ? 'border-emerald-500/70'
+                    : 'border-slate-700/80 hover:border-amber-500/60'
+                }`}
+              >
+                <LivePeerSurface
+                  peer={peer}
+                  lightMode={lightMode}
+                  onVideoHealthChange={handlePeerVideoHealthChange}
+                  compact
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/45 pointer-events-none" />
+                <span className="absolute top-2.5 left-3 z-10 text-xs font-extrabold text-amber-400 tabular-nums bg-[#080B12]/75 px-1.5 py-0.5 rounded">
+                  {seatNum}
+                </span>
+                <span
+                  className={`absolute top-2.5 right-2.5 z-10 p-1 rounded-md ${
+                    peer.isMicOn ? 'bg-emerald-950/85 text-emerald-300' : 'bg-red-950/85 text-red-300'
+                  }`}
+                >
+                  {peer.isMicOn ? <Mic className="w-3 h-3" /> : <MicOff className="w-3 h-3" />}
+                </span>
+                <div className="absolute bottom-2 inset-x-2.5 z-10 flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-extrabold text-slate-100 truncate">
+                    {peer.baptismalName || peer.userName}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 3. BOTTOM COLLAPSIBLE LIVE CHAT & PARTICIPANTS STRIP (Matches bottom of Screenshot 1) */}
+      <section className="rounded-2xl bg-[#0D111A] border border-amber-500/40 overflow-hidden shadow-xl">
+        <div className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTabPanel((prev) => (prev === 'none' ? 'chat' : 'none'))}
+            className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+          >
+            <Globe className="w-5 h-5 text-amber-400 shrink-0" />
+            <span className="text-xs sm:text-sm font-extrabold text-slate-100 truncate">
+              የቀጥታ ቻት እና ተሳታፊዎች ({totalLiveParticipants})
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTabPanel((prev) => (prev === 'chat' ? 'none' : 'chat'))}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold border inline-flex items-center gap-1.5 transition ${
+                activeTabPanel === 'chat'
+                  ? 'bg-amber-500 text-stone-950 border-amber-400'
+                  : 'bg-[#131926] border-slate-700 text-slate-200 hover:border-amber-500/50'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>ቻት ({chatMessages.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTabPanel((prev) => (prev === 'participants' ? 'none' : 'participants'))}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold border inline-flex items-center gap-1.5 transition ${
+                activeTabPanel === 'participants'
+                  ? 'bg-amber-500 text-stone-950 border-amber-400'
+                  : 'bg-[#131926] border-slate-700 text-slate-200 hover:border-amber-500/50'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>ተሳታፊዎች</span>
+            </button>
+          </div>
+        </div>
+
+        {activeTabPanel === 'chat' && (
+          <div className="border-t border-slate-800 bg-[#080B12] flex flex-col max-h-[380px]">
+            <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
+              {chatMessages.length === 0 && (
+                <p className="text-xs text-slate-400 text-center py-6 font-bold">
+                  መልእክቶችዎ ለሁሉም የጉባኤው ተሳታፊዎች በቀጥታ ይታያሉ።
+                </p>
+              )}
+              {chatMessages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`p-2.5 rounded-xl border text-xs space-y-1 ${
+                    msg.isPriest
+                      ? 'bg-amber-950/50 border-amber-600/50 text-amber-100'
+                      : 'bg-[#111725] border-slate-800 text-slate-100'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className={`font-extrabold ${msg.isPriest ? 'text-amber-300' : 'text-slate-200'}`}>
+                      {msg.sender}
+                    </span>
+                    <span className="text-[10px] text-slate-400 font-mono">{msg.time}</span>
+                  </div>
+                  <p className="leading-relaxed font-semibold">{msg.text}</p>
+                </div>
+              ))}
+              <div ref={chatBottomRef} />
+            </div>
+
+            <div className="px-3 py-2 bg-[#0D111A] border-t border-slate-800 flex gap-1.5 overflow-x-auto text-[11px]">
+              {['አሜን!', 'ቃለ ሕይወት ያሰማልን', 'አባታችን ይባርኩን', 'ጸልዩልን'].map((phrase) => (
+                <button
+                  key={phrase}
+                  type="button"
+                  onClick={() => sendChatText(phrase)}
+                  className="px-2.5 py-1 rounded bg-[#131926] border border-slate-700 hover:border-amber-500/50 text-amber-200 font-bold whitespace-nowrap transition"
+                >
+                  {phrase}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={handleSendMessage} className="p-2.5 bg-[#080B12] border-t border-slate-800 flex gap-2">
+              <input
+                type="text"
+                value={newChatText}
+                onChange={(e) => setNewChatText(e.target.value)}
+                placeholder="ሀሳብ ወይም ጥያቄ ይጻፉ..."
+                className="flex-1 bg-[#131926] border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              />
+              <button
+                type="submit"
+                className="p-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 transition shadow"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        )}
+
+        {activeTabPanel === 'participants' && (
+          <div className="border-t border-slate-800 bg-[#080B12] p-3.5 space-y-2 max-h-[340px] overflow-y-auto">
+            <div className="p-2.5 rounded-xl bg-amber-950/35 border border-amber-600/40 flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-full bg-amber-500 text-stone-950 font-extrabold flex items-center justify-center text-xs">
+                  {effectiveName.charAt(0)}
+                </div>
+                <div>
+                  <p className="font-extrabold text-amber-200">
+                    {effectiveName} (እኔ) {resolvedSelfSeat ? `· ወንበር #${resolvedSelfSeat}` : ''}
+                  </p>
+                  <p className="text-[10px] text-slate-300 font-bold">
+                    {user.role === 'priest' ? 'ቀሲስ / አስተማሪ' : selfOnStage ? 'መድረክ ላይ' : 'ተመልካች'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {isHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400 animate-bounce" />}
+                {isMicOn ? <Mic className="w-3.5 h-3.5 text-emerald-400" /> : <MicOff className="w-3.5 h-3.5 text-red-400" />}
+              </div>
+            </div>
+
+            {remotePeers.map((p) => (
+              <div
+                key={p.peerId}
+                onClick={() => setFocusedStageId(p.peerId)}
+                className="p-2.5 rounded-xl bg-[#111725] border border-slate-800 hover:border-amber-500/40 flex items-center justify-between gap-2 text-xs cursor-pointer"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-full bg-[#192234] text-amber-200 font-extrabold flex items-center justify-center text-xs shrink-0">
+                    {(p.baptismalName || p.userName || 'ተ').charAt(0)}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-slate-100 font-bold truncate">
+                      {p.baptismalName || p.userName} {p.seatNumber ? `· ወንበር #${p.seatNumber}` : ''}
+                    </p>
+                    <p className="text-[10px] text-slate-400 font-bold">
+                      {p.role === 'priest' ? 'ቀሲስ' : p.onStage !== false ? 'መድረክ' : 'ተመልካች'}
+                    </p>
                   </div>
                 </div>
-
-                {remotePeers.map((p) => (
-                  <div
-                    key={p.peerId}
-                    className="p-2.5 rounded-xl bg-stone-900/60 border border-stone-800 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-7 h-7 rounded-full bg-stone-800 text-amber-200 font-extrabold flex items-center justify-center text-xs shrink-0">
-                        {(p.baptismalName || p.userName || 'ተ').charAt(0)}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-stone-100 font-bold truncate">{p.baptismalName || p.userName}</p>
-                        <p className="text-[10px] text-stone-400 font-bold">
-                          {p.role === 'priest' ? 'ቀሲስ' : p.onStage !== false ? 'መድረክ' : 'ተመልካች'}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {user.role === 'priest' && (
-                        <button
-                          onClick={() => handlePromoteStage(p.peerId, p.onStage === false)}
-                          title={p.onStage === false ? 'ወደ መድረክ አውጣ' : 'ከመድረክ አውርድ'}
-                          className="p-1 rounded bg-amber-950/70 border border-amber-700/50 text-amber-300 hover:bg-amber-800"
-                        >
-                          {p.onStage === false ? (
-                            <ArrowUpCircle className="w-3.5 h-3.5" />
-                          ) : (
-                            <ArrowDownCircle className="w-3.5 h-3.5" />
-                          )}
-                        </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {user.role === 'priest' && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handlePromoteStage(p.peerId, p.onStage === false);
+                      }}
+                      title={p.onStage === false ? 'ወደ መድረክ አውጣ' : 'ከመድረክ አውርድ'}
+                      className="p-1 rounded bg-amber-950/70 border border-amber-700/50 text-amber-300 hover:bg-amber-800"
+                    >
+                      {p.onStage === false ? (
+                        <ArrowUpCircle className="w-3.5 h-3.5" />
+                      ) : (
+                        <ArrowDownCircle className="w-3.5 h-3.5" />
                       )}
-                      {p.isHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400 animate-bounce" />}
-                      {p.isMicOn ? <Mic className="w-3.5 h-3.5 text-emerald-400" /> : <MicOff className="w-3.5 h-3.5 text-stone-500" />}
-                    </div>
-                  </div>
-                ))}
-
-                {user.role === 'priest' && remotePeers.length > 0 && (
-                  <button
-                    onClick={() => {
-                      wsRef.current?.send(JSON.stringify({ type: 'host-mute-all' }));
-                    }}
-                    className="w-full py-2.5 mt-2 rounded-xl bg-red-950 hover:bg-red-900 border border-red-700 text-red-200 text-xs font-extrabold"
-                  >
-                    ሁሉንም ማይኮች ዝጋ (Mute All)
-                  </button>
-                )}
+                    </button>
+                  )}
+                  {p.isHandRaised && <Hand className="w-3.5 h-3.5 text-amber-400 animate-bounce" />}
+                  {p.isMicOn ? <Mic className="w-3.5 h-3.5 text-emerald-400" /> : <MicOff className="w-3.5 h-3.5 text-slate-500" />}
+                </div>
               </div>
+            ))}
+
+            {user.role === 'priest' && remotePeers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  wsRef.current?.send(JSON.stringify({ type: 'host-mute-all' }));
+                }}
+                className="w-full py-2.5 mt-2 rounded-xl bg-red-950 hover:bg-red-900 border border-red-700 text-red-200 text-xs font-extrabold"
+              >
+                ሁሉንም ማይኮች ዝጋ (Mute All)
+              </button>
             )}
           </div>
         )}
-      </div>
-
-      {/* 4. ZOOM BOTTOM MAIN CONTROL TOOLBAR */}
-      <div className="p-3 sm:p-4 rounded-2xl bg-gradient-to-r from-stone-950 via-stone-900 to-stone-950 border-2 border-amber-800/40 shadow-2xl flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={handleToggleMic}
-            className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-extrabold border transition shadow-lg ${
-              isMicOn
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
-                : 'bg-stone-900 hover:bg-stone-800 text-red-300 border-red-800/60'
-            }`}
-          >
-            {isMicOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4 text-red-400" />}
-            <span className="hidden sm:inline">{isMicOn ? 'ማይክ ክፍት ነው' : 'ማይክ ዝግ ነው'}</span>
-          </button>
-
-          <button
-            onClick={handleToggleVideo}
-            className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-extrabold border transition shadow-lg ${
-              isVideoOn
-                ? 'bg-stone-900 hover:bg-stone-800 text-stone-100 border-stone-700'
-                : 'bg-red-950/80 hover:bg-red-900 text-red-200 border-red-700'
-            }`}
-          >
-            {isVideoOn ? <Video className="w-4 h-4 text-emerald-400" /> : <VideoOff className="w-4 h-4 text-red-400" />}
-            <span className="hidden sm:inline">{isVideoOn ? 'ካሜራ በርቷል' : 'ካሜራ ዝግ ነው'}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              const nextMuted = !isGlobalAudioMuted;
-              setIsGlobalAudioMuted(nextMuted);
-              if (!nextMuted) unlockRemoteAudio();
-            }}
-            className={`p-2.5 rounded-xl border transition ${
-              isGlobalAudioMuted
-                ? 'bg-red-950 border-red-700 text-red-300'
-                : 'bg-stone-900 border-stone-700 text-stone-200 hover:text-amber-200'
-            }`}
-            title={isGlobalAudioMuted ? 'የተሳታፊዎችን ድምፅ ክፈት' : 'የተሳታፊዎችን ድምፅ ዝጋ'}
-          >
-            {isGlobalAudioMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={handleToggleHand}
-            className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-extrabold border transition shadow-lg ${
-              isHandRaised
-                ? 'bg-amber-500 hover:bg-amber-400 text-stone-950 border-amber-300 animate-bounce'
-                : 'bg-stone-900 hover:bg-stone-800 text-amber-200 border-amber-700/60'
-            }`}
-          >
-            <Hand className="w-4 h-4" />
-            <span>{isHandRaised ? 'እጅ ወጥቷል' : 'እጅ አውጣ'}</span>
-          </button>
-
-          <button
-            onClick={handleToggleScreenShare}
-            className={`flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs font-bold border transition hidden sm:flex ${
-              isScreenSharing
-                ? 'bg-emerald-950 text-emerald-200 border-emerald-500'
-                : 'bg-stone-900 hover:bg-stone-800 text-stone-200 border-stone-700'
-            }`}
-          >
-            <Share2 className="w-4 h-4 text-amber-400" />
-            <span className="hidden md:inline">{isScreenSharing ? 'ማጋራት አቁም' : 'ስክሪን አጋራ'}</span>
-          </button>
-
-          <div className="relative">
-            <button
-              onClick={() => setShowReactionsMenu(!showReactionsMenu)}
-              className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-amber-200 border border-stone-700 text-xs font-bold transition"
-            >
-              <Smile className="w-4 h-4 text-amber-400" />
-              <span className="hidden md:inline">ምላሾች</span>
-            </button>
-
-            {showReactionsMenu && (
-              <div className="absolute bottom-12 left-1/2 -translate-x-1/2 p-2 bg-stone-950 border border-amber-700/60 rounded-2xl shadow-2xl flex items-center gap-2 z-50">
-                {['🙏', '✝️', '❤️', '👏', '💡'].map((emoji) => (
-                  <button
-                    key={emoji}
-                    onClick={() => handleSendReaction(emoji)}
-                    className="p-2 hover:bg-stone-900 rounded-xl transition text-2xl"
-                  >
-                    {emoji}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <button
-            onClick={() => toggleSpiritualHymn((playing) => setAudioHymnPlaying(playing))}
-            className={`flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-bold transition hidden lg:flex ${
-              audioHymnPlaying
-                ? 'bg-amber-950 border-amber-500 text-amber-200 animate-pulse'
-                : 'bg-stone-900 border-stone-800 text-stone-300 hover:text-amber-200'
-            }`}
-          >
-            <Volume2 className="w-4 h-4 text-amber-400" />
-            <span>{audioHymnPlaying ? 'የበገና ዜማ በርቷል' : 'የበገና ዜማ'}</span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setActiveTabPanel((prev) => (prev === 'chat' ? 'none' : 'chat'))}
-            className={`p-2.5 rounded-xl border transition ${
-              activeTabPanel === 'chat'
-                ? 'bg-amber-900/80 text-amber-200 border-amber-500 font-bold'
-                : 'bg-stone-900 text-stone-300 border-stone-700'
-            }`}
-            title="የቀጥታ ቻት"
-          >
-            <MessageSquare className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={() => setActiveTabPanel((prev) => (prev === 'participants' ? 'none' : 'participants'))}
-            className={`p-2.5 rounded-xl border transition ${
-              activeTabPanel === 'participants'
-                ? 'bg-amber-900/80 text-amber-200 border-amber-500 font-bold'
-                : 'bg-stone-900 text-stone-300 border-stone-700'
-            }`}
-            title="ተሳታፊዎች"
-          >
-            <Users className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={() => {
-              if (onLeaveMeeting) onLeaveMeeting();
-              else window.location.reload();
-            }}
-            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-red-950/80 hover:bg-red-900 border border-red-700/70 text-red-200 text-xs font-extrabold transition shadow"
-          >
-            <PhoneOff className="w-4 h-4 text-red-300" />
-            <span className="hidden sm:inline">ውጣ</span>
-          </button>
-        </div>
-      </div>
+      </section>
     </div>
   );
 };

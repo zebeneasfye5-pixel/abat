@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import {
   X,
   ArrowLeft,
@@ -19,6 +19,14 @@ import {
   Phone,
   Copy,
   FileSpreadsheet,
+  BookOpen,
+  Heart,
+  Share2,
+  UserPlus,
+  Smartphone,
+  Flame,
+  LogIn,
+  Lock,
 } from 'lucide-react';
 import {
   ConfessionBooking,
@@ -28,6 +36,9 @@ import {
   MemberDirectoryRecord,
   AbatAnnouncementRecord,
   AbatRoomRecord,
+  BankAccountInfo,
+  MinistryBankAccounts,
+  CommunityEngagement,
 } from '../types';
 import {
   fetchMembersDirectory,
@@ -48,6 +59,28 @@ import {
   archiveAbatAnnouncement,
 } from '../firebase';
 
+const SecretConfessionRoom = lazy(() =>
+  import('./SecretConfessionRoom').then((m) => ({ default: m.SecretConfessionRoom }))
+);
+const SpiritualWallet = lazy(() =>
+  import('./SpiritualWallet').then((m) => ({ default: m.SpiritualWallet }))
+);
+const OfflineLibrary = lazy(() =>
+  import('./OfflineLibrary').then((m) => ({ default: m.OfflineLibrary }))
+);
+
+export type DashboardTabId =
+  | 'secret_room'
+  | 'wallet'
+  | 'offline'
+  | 'community'
+  | 'profile'
+  | 'confessions'
+  | 'children'
+  | 'assembly_control'
+  | 'wallet_audit'
+  | 'system';
+
 interface SuperDashboardDrawerProps {
   isOpen: boolean;
   onClose: () => void;
@@ -55,12 +88,23 @@ interface SuperDashboardDrawerProps {
   onUpdateBookingStatus: (id: string, status: 'confirmed' | 'completed' | 'cancelled') => void;
   walletState: WalletState;
   transactions: WalletTransaction[];
+  ministryBanks?: MinistryBankAccounts;
+  userBankAccount?: BankAccountInfo | null;
+  onGivingSuccess?: (newTx: WalletTransaction, newBal: WalletState) => void;
+  onBankConfigUpdated?: (ministryBanks: MinistryBankAccounts, userBankAccount: BankAccountInfo | null) => void;
   currentUser: UserProfile;
   onUpdateUser?: (updated: UserProfile) => void;
   onOpenAuthModal?: () => void;
   onDataRestored?: () => void;
   announcements?: AbatAnnouncementRecord[];
   rooms?: AbatRoomRecord[];
+  engagement?: CommunityEngagement;
+  hasLiked?: boolean;
+  onToggleLike?: () => void;
+  onShareSite?: () => void;
+  onOpenContactsInvite?: () => void;
+  onOpenInstall?: () => void;
+  initialTab?: DashboardTabId;
 }
 
 export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
@@ -70,14 +114,25 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
   onUpdateBookingStatus,
   walletState,
   transactions,
+  ministryBanks,
+  userBankAccount,
+  onGivingSuccess,
+  onBankConfigUpdated,
   currentUser,
   onUpdateUser,
   onOpenAuthModal,
   onDataRestored,
   announcements = [],
   rooms = [],
+  engagement = { likesCount: 0, sharesCount: 0, contactsCount: 0 },
+  hasLiked = false,
+  onToggleLike,
+  onShareSite,
+  onOpenContactsInvite,
+  onOpenInstall,
+  initialTab = 'secret_room',
 }) => {
-  const [activeTab, setActiveTab] = useState<'profile' | 'children' | 'confessions' | 'assembly_control' | 'wallet_audit' | 'system'>('profile');
+  const [activeTab, setActiveTab] = useState<DashboardTabId>(initialTab);
 
   const [profileForm, setProfileForm] = useState({
     fullName: currentUser.fullName || '',
@@ -395,7 +450,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
     >
       
       {/* Sliding Drawer Container */}
-      <div className="w-full max-w-3xl bg-stone-950 border-l border-amber-800/40 h-full flex flex-col shadow-2xl animate-slide-left">
+      <div className="w-full max-w-4xl bg-stone-950 border-l border-amber-800/40 h-full flex flex-col shadow-2xl animate-slide-left">
         
         {/* Drawer Header */}
         <div className="p-4 sm:p-5 border-b border-stone-800 bg-gradient-to-r from-stone-950 via-red-950/30 to-amber-950/30 flex items-center justify-between gap-2">
@@ -410,10 +465,10 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
             </button>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-heading font-bold text-amber-100 truncate">
-                የጀርባው ሙሉ መቆጣጠሪያ ዳሽቦርድ
+                የጀርባው ሙሉ መንፈሳዊ አገልግሎት እና መቆጣጠሪያ ዳሽቦርድ
               </h2>
               <p className="text-[11px] text-stone-400 truncate">
-                የተጠቃሚ ፕሮፋይል፣ የገንዘብ ዋሌት፣ የንስሐ ልጆችና የስርዓቱ መቆጣጠሪያ
+                ሚስጥር ቤት፣ ዋሌት፣ የኦፍላይን ጸሎት፣ ግብዣ፣ ፕሮፋይልና የስርዓቱ መቆጣጠሪያ
               </p>
             </div>
           </div>
@@ -427,21 +482,25 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
           </button>
         </div>
 
-        {/* Dashboard Navigation Tabs */}
-        <div className="flex overflow-x-auto border-b border-stone-800 bg-stone-900/40 p-2 gap-1 text-xs font-medium">
+        {/* Dashboard Navigation Tabs (Relocated clean backend features) */}
+        <div className="flex overflow-x-auto border-b border-stone-800 bg-stone-900/50 p-2 gap-1.5 text-xs font-medium">
           {[
+            { id: 'secret_room', label: 'ሚስጥር ቤት', icon: Shield },
+            { id: 'wallet', label: 'መንፈሳዊ ዋሌት', icon: Wallet },
+            { id: 'offline', label: 'የኦፍላይን ጸሎት', icon: BookOpen },
+            { id: 'community', label: 'መጋበዝና አገልግሎት', icon: UserPlus },
             { id: 'profile', label: 'የእኔ ፕሮፋይል', icon: User },
-            { id: 'children', label: 'የንስሐ ልጆች ዝርዝር', icon: Users },
             { id: 'confessions', label: 'የንስሐ ቀጠሮዎች', icon: Calendar },
+            { id: 'children', label: 'የንስሐ ልጆች', icon: Users },
             { id: 'assembly_control', label: 'የአዳራሽ ቁጥጥር', icon: Mic },
-            { id: 'wallet_audit', label: 'የገንዘብ ዋሌት ኦዲት', icon: Wallet },
-            { id: 'system', label: 'የስርዓት ደህንነት', icon: Shield },
+            { id: 'wallet_audit', label: 'የዋሌት ኦዲት', icon: Wallet },
+            { id: 'system', label: 'ደህንነትና ባክአፕ', icon: Shield },
           ].map((tab) => {
             const Icon = tab.icon;
             return (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id as any)}
+                onClick={() => setActiveTab(tab.id as DashboardTabId)}
                 className={`flex items-center gap-1.5 px-3 py-2 rounded-lg transition whitespace-nowrap ${
                   activeTab === tab.id
                     ? 'bg-amber-950 border border-amber-600/50 text-amber-200 font-bold shadow-md'
@@ -456,7 +515,181 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
         </div>
 
         {/* Drawer Scrollable Content Area */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+
+          {/* SECRET CONFESSION ROOM (Behind Dashboard) */}
+          {activeTab === 'secret_room' && (
+            <div className="space-y-4">
+              {currentUser.isAuthenticated ? (
+                <Suspense fallback={<div className="py-12 text-center text-xs text-amber-300">በመክፈት ላይ...</div>}>
+                  <SecretConfessionRoom
+                    user={currentUser}
+                    bookings={bookings}
+                    onCompleteConfession={(id) => onUpdateBookingStatus(id, 'completed')}
+                  />
+                </Suspense>
+              ) : (
+                <div className="p-6 rounded-2xl bg-stone-900/70 border border-amber-700/40 text-center space-y-4">
+                  <div className="w-12 h-12 mx-auto rounded-xl bg-red-950/70 border border-red-600/50 flex items-center justify-center text-red-300">
+                    <Lock className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-base font-heading font-bold text-amber-200">የንስሐ ሚስጥር ቤት</h3>
+                    <p className="text-xs text-stone-300">
+                      ከንስሐ አባት ጋር በሚስጥር ለመገናኘት በቅድሚያ በስምዎ ይግቡ።
+                    </p>
+                  </div>
+                  {onOpenAuthModal && (
+                    <button
+                      type="button"
+                      onClick={onOpenAuthModal}
+                      className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-stone-950 font-bold text-xs inline-flex items-center gap-2 transition"
+                    >
+                      <LogIn className="w-4 h-4" />
+                      <span>ግባ / አዲስ ተመዝገብ</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* SPIRITUAL WALLET (Behind Dashboard) */}
+          {activeTab === 'wallet' && (
+            <div className="space-y-4">
+              {currentUser.isAuthenticated ? (
+                <Suspense fallback={<div className="py-12 text-center text-xs text-amber-300">በመክፈት ላይ...</div>}>
+                  <SpiritualWallet
+                    user={currentUser}
+                    walletState={walletState}
+                    transactions={transactions}
+                    ministryBanks={ministryBanks}
+                    userBankAccount={userBankAccount}
+                    onGivingSuccess={onGivingSuccess || (() => {})}
+                    onBankConfigUpdated={onBankConfigUpdated}
+                  />
+                </Suspense>
+              ) : (
+                <div className="p-6 rounded-2xl bg-stone-900/70 border border-amber-700/40 text-center space-y-4">
+                  <div className="w-12 h-12 mx-auto rounded-xl bg-emerald-950/70 border border-emerald-600/50 flex items-center justify-center text-emerald-300">
+                    <Wallet className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-base font-heading font-bold text-amber-200">መንፈሳዊ ዋሌት እና ባንክ</h3>
+                    <p className="text-xs text-stone-300">
+                      አስራት፣ በኩራትና ምጽዋት ለመላክና ሒሳብ ለመመልከት በቅድሚያ ይግቡ።
+                    </p>
+                  </div>
+                  {onOpenAuthModal && (
+                    <button
+                      type="button"
+                      onClick={onOpenAuthModal}
+                      className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-stone-950 font-bold text-xs inline-flex items-center gap-2 transition"
+                    >
+                      <LogIn className="w-4 h-4" />
+                      <span>ግባ / አዲስ ተመዝገብ</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* OFFLINE PRAYER & CANON LIBRARY (Behind Dashboard) */}
+          {activeTab === 'offline' && (
+            <Suspense fallback={<div className="py-12 text-center text-xs text-amber-300">በመክፈት ላይ...</div>}>
+              <OfflineLibrary />
+            </Suspense>
+          )}
+
+          {/* COMMUNITY, ABOUT INFO, LIKE, SHARE, PHONE INVITE & PWA INSTALL (Moved off front page) */}
+          {activeTab === 'community' && (
+            <div className="space-y-5 text-xs">
+              <div className="p-5 rounded-2xl bg-gradient-to-br from-stone-900 via-amber-950/20 to-stone-950 border border-amber-700/40 space-y-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-xl bg-amber-950/80 border border-amber-600/50 flex items-center justify-center text-amber-400">
+                    <Flame className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-heading font-bold text-amber-200">
+                      ቀሲስ ሄኖክ — የንስሐና የመንፈሳዊ አገልግሎት ሥርዓት
+                    </h3>
+                    <p className="text-stone-400 text-[11px]">
+                      "አቤቱ፥ ንጹሕ ልብን ፍጠርልኝ፥ የቀናውንም መንፈስ በውስጤ አድስ።" (መዝሙረ ዳዊት ፶፩:፲ (51:10))
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
+                  <div className="p-3 rounded-xl bg-stone-950/80 border border-stone-800 flex items-center gap-2 text-stone-200 font-bold">
+                    <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>100% ሚስጥራዊ የካህን ቃል</span>
+                  </div>
+                  <div className="p-3 rounded-xl bg-stone-950/80 border border-stone-800 flex items-center gap-2 text-stone-200 font-bold">
+                    <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>ያለ ኢንተርኔት የሚሰራ (ኦፍላይን)</span>
+                  </div>
+                  <div className="p-3 rounded-xl bg-stone-950/80 border border-stone-800 flex items-center gap-2 text-stone-200 font-bold">
+                    <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>ቀጥታ HD ድምፅና ቪዲዮ</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-5 rounded-2xl bg-stone-900/60 border border-stone-800 space-y-3">
+                <h4 className="text-sm font-bold text-amber-200">ድህረገጹን ያጋሩ፣ ሰው ይጋብዙ እና አፑን ይጫኑ</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {onToggleLike && (
+                    <button
+                      type="button"
+                      onClick={onToggleLike}
+                      className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition ${
+                        hasLiked
+                          ? 'bg-red-950/90 border-red-500 text-red-200'
+                          : 'bg-stone-950 border-stone-700 text-stone-200 hover:border-red-500/60'
+                      }`}
+                    >
+                      <Heart className={`w-4 h-4 ${hasLiked ? 'fill-red-400 text-red-400' : 'text-red-400'}`} />
+                      <span>ላይክ ({engagement.likesCount})</span>
+                    </button>
+                  )}
+
+                  {onShareSite && (
+                    <button
+                      type="button"
+                      onClick={onShareSite}
+                      className="p-3 rounded-xl bg-amber-950/70 hover:bg-amber-900 border border-amber-700/60 text-amber-200 text-xs font-bold flex items-center justify-center gap-2 transition"
+                    >
+                      <Share2 className="w-4 h-4 text-amber-400" />
+                      <span>ድህረገፁን ሼር አድርግ ({engagement.sharesCount})</span>
+                    </button>
+                  )}
+
+                  {onOpenContactsInvite && (
+                    <button
+                      type="button"
+                      onClick={onOpenContactsInvite}
+                      className="p-3 rounded-xl bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-200 text-xs font-bold flex items-center justify-center gap-2 transition"
+                    >
+                      <UserPlus className="w-4 h-4 text-emerald-400" />
+                      <span>ከስልክ ሰው ጨምር ({engagement.contactsCount})</span>
+                    </button>
+                  )}
+
+                  {onOpenInstall && (
+                    <button
+                      type="button"
+                      onClick={onOpenInstall}
+                      className="p-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-extrabold flex items-center justify-center gap-2 transition"
+                    >
+                      <Smartphone className="w-4 h-4" />
+                      <span>አፕሊኬሽኑን ወደ ስልክ ጫን</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
           
           {/* TAB 0: User Profile & Account Management (በስተጀርባ የተጫነ የተጠቃሚ ፕሮፋይል) */}
           {activeTab === 'profile' && (

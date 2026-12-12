@@ -2116,11 +2116,30 @@ interface RoomClient {
   isHandRaised: boolean;
   isScreenSharing: boolean;
   onStage: boolean;
+  seatNumber: number | null;
 }
 
 const MAX_DIRECT_MESH_PEERS = 8;
+const MAX_HALL_SEATS = 24;
 const activeRooms = new Map<string, Set<RoomClient>>();
 const roomChatHistory = new Map<string, Array<{ id: string; sender: string; text: string; time: string; isPriest?: boolean }>>();
+
+function findAvailableSeat(roomSet: Set<RoomClient>, preferredRaw?: unknown, exclude?: RoomClient | null): number | null {
+  const taken = new Set<number>();
+  roomSet.forEach((c) => {
+    if (c !== exclude && typeof c.seatNumber === 'number' && c.seatNumber >= 1 && c.seatNumber <= MAX_HALL_SEATS) {
+      taken.add(c.seatNumber);
+    }
+  });
+  const preferred = Number(preferredRaw);
+  if (Number.isInteger(preferred) && preferred >= 1 && preferred <= MAX_HALL_SEATS && !taken.has(preferred)) {
+    return preferred;
+  }
+  for (let s = 1; s <= MAX_HALL_SEATS; s++) {
+    if (!taken.has(s)) return s;
+  }
+  return null;
+}
 
 function safeWsSend(ws: WebSocket, serialized: string, priority: 'high' | 'normal' | 'low' = 'high') {
   // Backpressure guard: strictly prioritize audio/signaling ahead of JPEG video frames so slow 4G links never stall audio
@@ -2211,20 +2230,22 @@ wss.on('connection', (ws: WebSocket) => {
         // Beyond 8 peers, new entrants join smoothly as Stage-Subscribing Audience (no N x N bandwidth explosion!).
         const currentStageCount = Array.from(roomSet).filter((c) => c.onStage).length;
         const canEnterStage = role === 'priest' || currentStageCount < MAX_DIRECT_MESH_PEERS;
+        const assignedSeat = findAvailableSeat(roomSet, payload.seatNumber);
 
         currentClient = {
           ws,
           isAlive: true,
           roomId,
           userId,
-          userName: String(payload.userName || 'የንስሐ ልጅ'),
-          baptismalName: String(payload.baptismalName || payload.userName || 'የንስሐ ልጅ'),
+          userName: String(payload.userName || 'ተሳታፊ'),
+          baptismalName: String(payload.baptismalName || payload.userName || 'ተሳታፊ'),
           role,
           isMicOn: canEnterStage ? Boolean(payload.isMicOn) : false,
           isVideoOn: canEnterStage && (payload.isVideoOn !== undefined ? Boolean(payload.isVideoOn) : true),
           isHandRaised: false,
           isScreenSharing: false,
           onStage: canEnterStage,
+          seatNumber: assignedSeat,
         };
         extWs.__clientRef = currentClient;
 
@@ -2243,6 +2264,7 @@ wss.on('connection', (ws: WebSocket) => {
             isHandRaised: c.isHandRaised,
             isScreenSharing: c.isScreenSharing,
             onStage: c.onStage,
+            seatNumber: c.seatNumber,
           }));
 
         roomSet.add(currentClient);
@@ -2255,6 +2277,7 @@ wss.on('connection', (ws: WebSocket) => {
             roomId,
             selfPeerId: userId,
             selfOnStage: currentClient.onStage,
+            selfSeatNumber: currentClient.seatNumber,
             broadcastMode: roomSet.size > MAX_DIRECT_MESH_PEERS ? 'stage-broadcast' : 'interactive-mesh',
             existingPeers,
             clientCount: roomSet.size,
@@ -2275,6 +2298,7 @@ wss.on('connection', (ws: WebSocket) => {
             isHandRaised: currentClient.isHandRaised,
             isScreenSharing: currentClient.isScreenSharing,
             onStage: currentClient.onStage,
+            seatNumber: currentClient.seatNumber,
           },
           broadcastMode: roomSet.size > MAX_DIRECT_MESH_PEERS ? 'stage-broadcast' : 'interactive-mesh',
           clientCount: roomSet.size,
@@ -2299,6 +2323,7 @@ wss.on('connection', (ws: WebSocket) => {
             senderName: currentClient.baptismalName || currentClient.userName,
             senderRole: currentClient.role,
             senderOnStage: currentClient.onStage,
+            senderSeatNumber: currentClient.seatNumber,
             signal: payload.signal,
           });
           roomSet.forEach((client) => {
@@ -2309,15 +2334,33 @@ wss.on('connection', (ws: WebSocket) => {
         }
       }
 
-      // C. Media State Sync (Mic, Video, Hand Raise, Screen Share)
+      // C. Media State Sync (Mic, Video, Hand Raise, Screen Share, Hall Seat)
       else if (payload.type === 'room-media-state') {
         if (!currentClient) return;
+        const roomSet = activeRooms.get(currentClient.roomId);
         if (payload.isMicOn !== undefined) currentClient.isMicOn = Boolean(payload.isMicOn);
         if (payload.isVideoOn !== undefined) currentClient.isVideoOn = Boolean(payload.isVideoOn);
         if (payload.isHandRaised !== undefined) currentClient.isHandRaised = Boolean(payload.isHandRaised);
         if (payload.isScreenSharing !== undefined) currentClient.isScreenSharing = Boolean(payload.isScreenSharing);
+        if (payload.seatNumber !== undefined && roomSet) {
+          const reqSeat = Number(payload.seatNumber);
+          if (Number.isInteger(reqSeat) && reqSeat >= 1 && reqSeat <= MAX_HALL_SEATS) {
+            const seatBusy = Array.from(roomSet).some(
+              (c) => c !== currentClient && c.seatNumber === reqSeat
+            );
+            if (!seatBusy) {
+              currentClient.seatNumber = reqSeat;
+            }
+          }
+          safeWsSend(
+            ws,
+            JSON.stringify({
+              type: 'self-seat-updated',
+              seatNumber: currentClient.seatNumber,
+            })
+          );
+        }
 
-        const roomSet = activeRooms.get(currentClient.roomId);
         if (roomSet) {
           const updateMsg = JSON.stringify({
             type: 'peer-media-state',
@@ -2329,6 +2372,7 @@ wss.on('connection', (ws: WebSocket) => {
             isHandRaised: currentClient.isHandRaised,
             isScreenSharing: currentClient.isScreenSharing,
             onStage: currentClient.onStage,
+            seatNumber: currentClient.seatNumber,
           });
           roomSet.forEach((client) => {
             if (client.ws !== ws) {

@@ -444,9 +444,8 @@ async function readSseStream(
     if (err?.name === 'AbortError' || signal?.aborted) throw err;
     const isTransient = Boolean(err?.retryable) || err?.status === 502 || err?.status === 503 || err?.status === 504;
     if (!isTransient) throw err;
-    // Wait 1.6s and retry automatically once when Gemini server reports transient high demand (503)
     await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(resolve, 1600);
+      const t = setTimeout(resolve, 350);
       signal?.addEventListener(
         'abort',
         () => {
@@ -458,6 +457,39 @@ async function readSseStream(
     });
     return readSseStreamOnce(path, body, onChunk, signal);
   }
+}
+
+const ORTHODOX_SEARCH_CACHE_KEY = 'qesis_orthodox_search_cache_v2';
+const MAX_LOCAL_SEARCH_CACHE = 50;
+
+export function getCachedOrthodoxSearch(category: string, query: string): string | null {
+  try {
+    const raw = localStorage.getItem(ORTHODOX_SEARCH_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    const key = `${category}:${query.trim().toLowerCase()}`;
+    return typeof parsed?.[key] === 'string' && parsed[key].trim() ? parsed[key] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedOrthodoxSearch(category: string, query: string, text: string): void {
+  if (!text || text.startsWith('⚠️')) return;
+  try {
+    const raw = localStorage.getItem(ORTHODOX_SEARCH_CACHE_KEY);
+    const parsed: Record<string, string> = raw ? JSON.parse(raw) : {};
+    const key = `${category}:${query.trim().toLowerCase()}`;
+    delete parsed[key];
+    parsed[key] = text;
+    const keys = Object.keys(parsed);
+    if (keys.length > MAX_LOCAL_SEARCH_CACHE) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_LOCAL_SEARCH_CACHE)) {
+        delete parsed[oldKey];
+      }
+    }
+    localStorage.setItem(ORTHODOX_SEARCH_CACHE_KEY, JSON.stringify(parsed));
+  } catch {}
 }
 
 export interface GeminiChatTurn {
@@ -488,12 +520,24 @@ export async function streamOrthodoxSearch(
   signal?: AbortSignal,
   history?: GeminiChatTurn[]
 ): Promise<string> {
-  return readSseStream(
+  const isFresh = !history || history.length === 0;
+  if (isFresh) {
+    const localHit = getCachedOrthodoxSearch(category, query);
+    if (localHit) {
+      onChunk(localHit);
+      return localHit;
+    }
+  }
+  const result = await readSseStream(
     '/api/gemini/scripture-search-stream',
     { query, category, history },
     onChunk,
     signal
   );
+  if (isFresh && result) {
+    setCachedOrthodoxSearch(category, query, result);
+  }
+  return result;
 }
 
 export async function askSpiritualCounsel(

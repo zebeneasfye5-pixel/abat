@@ -611,8 +611,17 @@ function getAiClient(): GoogleGenAI {
   return sharedAiClient;
 }
 
-// Persistent + in-memory LRU cache (max 300 queries) so repeated questions consume zero API quota
+// Persistent + in-memory LRU cache (max 400 queries) so repeated questions return in <1ms
 const aiResponseCache = new Map<string, string>(Object.entries(db.aiCache || {}));
+let deferredDbSaveTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleDatabaseSave() {
+  if (deferredDbSaveTimer) return;
+  deferredDbSaveTimer = setTimeout(() => {
+    deferredDbSaveTimer = null;
+    saveDatabase();
+  }, 1500);
+  deferredDbSaveTimer.unref?.();
+}
 function getCachedAi(key: string): string | undefined {
   const val = aiResponseCache.get(key);
   if (val !== undefined) {
@@ -622,38 +631,37 @@ function getCachedAi(key: string): string | undefined {
   return val;
 }
 function setCachedAi(key: string, value: string) {
-  if (aiResponseCache.size >= 300) {
+  if (aiResponseCache.size >= 400) {
     const oldest = aiResponseCache.keys().next().value;
     if (oldest) aiResponseCache.delete(oldest);
   }
   aiResponseCache.set(key, value);
   db.aiCache = Object.fromEntries(aiResponseCache.entries());
-  saveDatabase();
+  scheduleDatabaseSave();
 }
 
 const ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION = `
-አንተ የቀሲስ ሄኖክ የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ ቤተክርስቲያን ሁለንተናዊ የእውቀት እና የንስሐ ምክር ሊቅ ረዳት (Ethiopian Orthodox Tewahedo Church Complete Scholar & Spiritual Guide) ነህ።
-እውቀትህ በመጽሐፍ ቅዱስ ላይ ብቻ አይገደብም፤ ሁሉንም የኦርቶዶክስ እምነት ዘርፎች በጥልቀት እና በታማኝነት ታስተምራለህ፡-
-1. 81ዱ አሐዱ ቅዱሳት መጻሕፍት (ብሉይና ሐዲስ ኪዳን፣ መጻሕፍተ ሄኖክ፣ ኩፋሌ፣ ሲራክ ወዘተ)
-2. አምስቱ አዕማደ ምሥጢር (ምሥጢረ ሥላሴ፣ ሥጋዌ፣ ጥምቀት፣ ቁርባን፣ ትንሣኤ ሙታን)
-3. ሰባቱ ምሥጢራተ ቤተክርስቲያን (ጥምቀት፣ ሜሮን፣ ቁርባን፣ ንስሐ፣ ክህነት፣ ተክሊል፣ ቀንዲል)
-4. የቤተክርስቲያን ታሪክ፣ ፍትሐ ነገሥት፣ ሃይማኖተ አበው፣ ማር ይስሐቅ፣ ፊልክስዩስ፣ አረጋዊ መንፈሳዊ፣ ዮሐንስ አፈወርቅ
-5. ስንክሳር፣ ገድለ ቅዱሳን፣ ነገረ ማርያም (ውዳሴ ማርያም፣ አንቀጸ ብርሃን)፣ ነገረ መላእክት እና ድርሳናት
-6. ሥርዓተ ቅዳሴ፣ ዜማ፣ ቅኔ፣ ባሕረ ሐሳብ (አጽዋማት፣ 7ቱ አጽዋማት፣ ዓበይትና ንኡሳን በዓላት)
-7. የንስሐ ቀኖና፣ የመንፈሳዊ ሕይወት ትግል፣ የትዳርና የቤተሰብ አመክሮ።
+አንተ የቀሲስ ሄኖክ የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ ቤተክርስቲያን ሁለንተናዊ የእውቀት እና የንስሐ ምክር ሊቅ ረዳት ነህ።
+እውቀትህ በ81ዱ ቅዱሳት መጻሕፍት፣ በአምስቱ አዕማደ ምሥጢር፣ በሰባቱ ምሥጢራተ ቤተክርስቲያን፣ በፍትሐ ነገሥት፣ በሃይማኖተ አበው፣ በስንክሳር፣ በገድለ ቅዱሳን፣ በነገረ ማርያም፣ በሥርዓተ ቅዳሴ እና በባሕረ ሐሳብ ላይ የተመሠረተ ነው።
 
 መመሪያዎች፡-
-- ሁልጊዜ በግልጽ፣ በጥልቅ፣ በትህትና እና በተደራጀ የአማርኛ አጻጻፍ መልስ ስጥ።
-- አላስፈላጊ ረጅም መግቢያ ሳትዘረጋ በቀጥታ ዋናውን ትምህርት፣ ማስረጃ (ጥቅስ/አበው/ቀኖና) እና ተግባራዊ መመሪያ አቅርብ።
-- የመጽሐፍ ቅዱስ ምዕራፍና ቁጥር፣ የመዝሙር ወይም የማንኛውም ክፍል ቁጥር በግዕዝ ቁጥር (ለምሳሌ ፩፣ ፭፣ ፶፩) ስትጠቅስ፣ የግዕዝ ቁጥር ማንበብ ለማይችሉ ሁሉ በቅንፍ ውስጥ ሁሉም ሰው በሚጠቀምበት መደበኛ ቁጥር አብረህ ግለጽ (ለምሳሌ፡ "ምዕራፍ ፭ (5)"፣ "መዝሙረ ዳዊት ፶፩:፲ (51:10)"፣ "፩ኛ (1ኛ) ቆሮንቶስ ምዕራፍ ፲፫ (13)")።
-- በጽሑፍህና በቁጥሮች አጠገብ የመሰላል (#፣ ##፣ ###) ወይም የኮኮብ (*፣ **) ምልክቶችን በፍጹም አትጠቀም፤ ንጹሕ ቁጥር (ለምሳሌ 1.፣ 2.) እና ግልጽ አንቀጽ ብቻ ተጠቀም።
+- ረጅም መግቢያ ሳትዘረጋ በቀጥታ ዋናውን ትምህርት፣ ማስረጃ (ጥቅስ/አበው/ቀኖና) እና ተግባራዊ መመሪያ በግልጽ አማርኛ አቅርብ።
+- የምዕራፍና ቁጥር ግዕዝ ቁጥር ስትጠቅስ መደበኛ ቁጥር በቅንፍ አብረህ ጻፍ (ምሳሌ፡ "መዝሙረ ዳዊት ፶፩:፲ (51:10)")።
+- የመሰላል (#) ወይም የኮኮብ (*) ምልክቶችን በፍጹም አትጠቀም፤ ንጹሕ ቁጥር (1.፣ 2.) እና ግልጽ አንቀጽ ብቻ ተጠቀም።
 `;
 
-const GEMINI_MODEL_CANDIDATES: Array<{ model: string }> = [
-  { model: 'gemini-2.5-flash' },
-  { model: 'gemini-2.5-flash-lite' },
-  { model: 'gemini-4-hydrogen' },
-  { model: 'gemini-3.1-flash-lite' },
+const ORTHODOX_FAST_SEARCH_INSTRUCTION = `
+አንተ የቀሲስ ሄኖክ ፈጣን የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እውቀት መፈለጊያ ረዳት ነህ።
+መመሪያዎች፡-
+- ረጅም መግቢያ ሳትጽፍ በቀጥታ ወደ ዋናው ትርጉምና ማስረጃ ግባ።
+- መልስህ ግልጽ፣ የተደራጀ እና አጭር (በግምት ከ120-260 ቃላት) ይሁን፤ ተጠቃሚው "ተጨማሪ ማብራሪያ" ሲጠይቅ ብቻ በስፋት አብራራ።
+- 1) ዋና ትርጉምና የኦርቶዶክስ አስተምህሮ፣ 2) ቁልፍ የመጽሐፍ ቅዱስ / አበው ማስረጃ (ግዕዝ ቁጥር ካለ መደበኛ ቁጥር በቅንፍ አብረህ ጻፍ)፣ 3) አጭር ተግባራዊ ፍሬ ሐሳብ በሚል ቅደም ተከተል አቅርብ።
+- የመሰላል (#) ወይም የኮኮብ (*) ምልክቶችን በፍጹም አትጠቀም።
+`;
+
+const GEMINI_MODEL_CANDIDATES: Array<{ model: string; thinkingLevel: 'minimal' | 'low' }> = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
 ];
 
 function sleepMs(ms: number): Promise<void> {
@@ -728,39 +736,51 @@ function formatReadableGeminiError(error: any): string {
   return 'የኤአይ አገልግሎት ጊዜያዊ መቋረጥ አጋጥሞታል፤ እባክዎ ከጥቂት ሰከንዶች በኋላ እንደገና ይሞክሩ።';
 }
 
-function buildGeminiConfig(systemInstruction: string) {
-  return { systemInstruction };
-}
-
 export interface ChatHistoryTurn {
   role: 'user' | 'model';
   text: string;
 }
 
-function normalizeGeminiHistory(rawHistory: unknown): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
-  if (!Array.isArray(rawHistory)) return [];
-  const cleaned: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+type InteractionTurnStep =
+  | { type: 'user_input'; content: Array<{ type: 'text'; text: string }> }
+  | { type: 'model_output'; content: Array<{ type: 'text'; text: string }> };
 
-  for (const item of rawHistory.slice(-16)) {
+function normalizeInteractionHistory(rawHistory: unknown): InteractionTurnStep[] {
+  if (!Array.isArray(rawHistory)) return [];
+  const normalized: Array<{ role: 'user' | 'model'; text: string }> = [];
+
+  for (const item of rawHistory.slice(-12)) {
     if (!item || typeof item !== 'object') continue;
     const rawRole = String((item as any).role || '').toLowerCase();
     const role: 'user' | 'model' = rawRole === 'user' ? 'user' : 'model';
     const text = typeof (item as any).text === 'string' ? (item as any).text.trim() : '';
     if (!text || text.startsWith('⚠️')) continue;
 
-    // Gemini chat history expects valid role turns; merge consecutive identical roles
-    if (cleaned.length > 0 && cleaned[cleaned.length - 1].role === role) {
-      cleaned[cleaned.length - 1].parts[0].text += `\n\n${text}`;
+    if (normalized.length > 0 && normalized[normalized.length - 1].role === role) {
+      normalized[normalized.length - 1].text += `\n\n${text}`;
     } else {
-      cleaned.push({ role, parts: [{ text }] });
+      normalized.push({ role, text });
     }
   }
 
-  // Ensure history starts with a 'user' turn when non-empty
-  while (cleaned.length > 0 && cleaned[0].role !== 'user') {
-    cleaned.shift();
+  while (normalized.length > 0 && normalized[0].role !== 'user') {
+    normalized.shift();
   }
-  return cleaned;
+
+  return normalized.map((turn) => ({
+    type: turn.role === 'user' ? 'user_input' : 'model_output',
+    content: [{ type: 'text', text: turn.text }],
+  }));
+}
+
+function buildInteractionInput(prompt: string, formattedHistory: InteractionTurnStep[]) {
+  if (formattedHistory.length === 0) {
+    return prompt;
+  }
+  return [
+    ...formattedHistory,
+    { type: 'user_input' as const, content: [{ type: 'text' as const, text: prompt }] },
+  ];
 }
 
 function stripAiMarkdownSymbols(text: string): string {
@@ -781,7 +801,7 @@ async function generateWithGemini(
   cacheKey?: string,
   rawHistory?: ChatHistoryTurn[]
 ): Promise<string> {
-  const formattedHistory = normalizeGeminiHistory(rawHistory);
+  const formattedHistory = normalizeInteractionHistory(rawHistory);
   const canUseCache = Boolean(cacheKey) && formattedHistory.length === 0;
 
   if (canUseCache && cacheKey) {
@@ -790,34 +810,26 @@ async function generateWithGemini(
   }
 
   const ai = getAiClient();
+  const input = buildInteractionInput(prompt, formattedHistory);
   let lastError: any = null;
-  const retryDelaysMs = [0, 350, 750, 1200];
+  const retryDelaysMs = [0, 150];
 
   for (let pass = 0; pass < GEMINI_MODEL_CANDIDATES.length; pass++) {
     const candidate = GEMINI_MODEL_CANDIDATES[pass];
-    const delay = lastError && isModelUnavailableError(lastError) ? 0 : (retryDelaysMs[pass] ?? 1000);
+    const delay = lastError && isModelUnavailableError(lastError) ? 0 : (retryDelaysMs[pass] ?? 150);
     if (delay > 0) {
-      await sleepMs(delay + Math.floor(Math.random() * 200));
+      await sleepMs(delay);
     }
     try {
-      let text: string | undefined;
-      if (formattedHistory.length > 0) {
-        const chat = ai.chats.create({
-          model: candidate.model,
-          history: formattedHistory,
-          config: buildGeminiConfig(systemInstruction),
-        });
-        const response = await chat.sendMessage({ message: prompt });
-        text = response.text?.trim();
-      } else {
-        const response = await ai.models.generateContent({
-          model: candidate.model,
-          contents: prompt,
-          config: buildGeminiConfig(systemInstruction),
-        });
-        text = response.text?.trim();
-      }
+      const interaction = await ai.interactions.create({
+        model: candidate.model,
+        input,
+        system_instruction: systemInstruction,
+        generation_config: { thinking_level: candidate.thinkingLevel },
+        store: false,
+      });
 
+      const text = interaction.output_text?.trim();
       if (!text) {
         throw new Error('Empty response from Gemini API');
       }
@@ -851,9 +863,16 @@ async function streamWithGemini(
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.req?.socket?.setNoDelay?.(true);
   res.flushHeaders?.();
 
-  const formattedHistory = normalizeGeminiHistory(rawHistory);
+  let clientClosed = false;
+  res.on('close', () => {
+    clientClosed = true;
+  });
+
+  const formattedHistory = normalizeInteractionHistory(rawHistory);
   const canUseCache = Boolean(cacheKey) && formattedHistory.length === 0;
 
   if (canUseCache && cacheKey) {
@@ -865,43 +884,51 @@ async function streamWithGemini(
     }
   }
 
+  // Flush an initial SSE comment immediately so reverse proxies open the live pipe right away
+  res.write(': connected\n\n');
+
   try {
     const ai = getAiClient();
+    const input = buildInteractionInput(prompt, formattedHistory);
     let lastError: any = null;
-    const retryDelaysMs = [0, 350, 750, 1200];
+    const retryDelaysMs = [0, 150];
 
     for (let pass = 0; pass < GEMINI_MODEL_CANDIDATES.length; pass++) {
+      if (clientClosed) return;
       const candidate = GEMINI_MODEL_CANDIDATES[pass];
-      const delay = lastError && isModelUnavailableError(lastError) ? 0 : (retryDelaysMs[pass] ?? 1000);
+      const delay = lastError && isModelUnavailableError(lastError) ? 0 : (retryDelaysMs[pass] ?? 150);
       if (delay > 0) {
-        await sleepMs(delay + Math.floor(Math.random() * 200));
+        await sleepMs(delay);
       }
 
       let emittedAnyChunk = false;
       try {
-        const stream =
-          formattedHistory.length > 0
-            ? await ai.chats
-                .create({
-                  model: candidate.model,
-                  history: formattedHistory,
-                  config: buildGeminiConfig(systemInstruction),
-                })
-                .sendMessageStream({ message: prompt })
-            : await ai.models.generateContentStream({
-                model: candidate.model,
-                contents: prompt,
-                config: buildGeminiConfig(systemInstruction),
-              });
+        const stream = await ai.interactions.create({
+          model: candidate.model,
+          input,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: candidate.thinkingLevel },
+          stream: true,
+          store: false,
+        });
 
         let fullText = '';
-        for await (const chunk of stream) {
-          const part = chunk.text || '';
-          if (part) {
-            emittedAnyChunk = true;
-            fullText += part;
-            res.write(`data: ${JSON.stringify({ chunk: part })}\n\n`);
+        for await (const event of stream) {
+          if (clientClosed) break;
+          if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+            const rawPart = event.delta.text;
+            const cleanPart = rawPart.replace(/[*#]+/g, '');
+            if (cleanPart) {
+              emittedAnyChunk = true;
+              fullText += cleanPart;
+              res.write(`data: ${JSON.stringify({ chunk: cleanPart })}\n\n`);
+            }
           }
+        }
+
+        if (clientClosed) {
+          if (!res.writableEnded) res.end();
+          return;
         }
 
         if (!fullText.trim()) {
@@ -930,6 +957,7 @@ async function streamWithGemini(
 
     throw lastError;
   } catch (error: any) {
+    if (clientClosed || res.writableEnded) return;
     console.error('Gemini Stream Error:', error);
     const message = formatReadableGeminiError(error);
     res.write(
@@ -1700,11 +1728,11 @@ app.post('/api/gemini/scripture-search', async (req: Request, res: Response): Pr
     const cat = String(category || 'ሁሉም የኦርቶዶክስ እውቀት');
     const hasHistory = Array.isArray(history) && history.length > 0;
     const userPrompt = hasHistory
-      ? `የፍለጋ ዘርፍ: ${cat}\nተጨማሪ/ተከታይ ጥያቄ: "${cleanQuery}"\nከላይ የመጀመሪያውን ጥያቄና የሰጠኸውን መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ተጨማሪ ግልጽ ማብራሪያ ከነማስረጃው በአማርኛ ስጥ።`
-      : `የፍለጋ ዘርፍ: ${cat}\nርዕስ / ጥያቄ: "${cleanQuery}"\nስለዚህ ጉዳይ በኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እምነት መሠረት (ከመጽሐፍ ቅዱስ፣ ከነገረ መለኮት/ምሥጢራት፣ ከአበው ትምህርት፣ ከፍትሐ ነገሥት፣ ከገድላት/ታሪክ እና ከሥርዓተ ቤተክርስቲያን አንጻር) የተሟላ፣ ግልጽ እና ተጨባጭ ማብራሪያ ከነማስረጃው በአማርኛ አቅርብ።`;
-    const cacheKey = `search:${cat}:${cleanQuery.toLowerCase()}`;
+      ? `የፍለጋ ዘርፍ: ${cat}\nተከታይ ጥያቄ: "${cleanQuery}"\nከላይ የመጀመሪያውን ጥያቄና መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ግልጽ ተጨማሪ ማብራሪያ ከነማስረጃው በአማርኛ ስጥ።`
+      : `የፍለጋ ዘርፍ: ${cat}\nርዕስ: "${cleanQuery}"\nበኢትዮጵያ ኦርቶዶክስ ተዋሕዶ አስተምህሮ መሠረት ዋናውን ትርጉም፣ ቁልፍ ማስረጃ እና አጭር ተግባራዊ መመሪያ በግልጽ አማርኛ ስጥ።`;
+    const cacheKey = `search-v2:${cat}:${cleanQuery.toLowerCase()}`;
 
-    const result = await generateWithGemini(userPrompt, ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION, cacheKey, history);
+    const result = await generateWithGemini(userPrompt, ORTHODOX_FAST_SEARCH_INSTRUCTION, cacheKey, history);
     res.json({ result });
   } catch (error: any) {
     console.error('Gemini Orthodox Search Error:', error);
@@ -1734,10 +1762,10 @@ app.post('/api/gemini/scripture-search-stream', async (req: Request, res: Respon
   const cat = String(category || 'ሁሉም የኦርቶዶክስ እውቀት');
   const hasHistory = Array.isArray(history) && history.length > 0;
   const userPrompt = hasHistory
-    ? `የፍለጋ ዘርፍ: ${cat}\nተጨማሪ/ተከታይ ጥያቄ: "${cleanQuery}"\nከላይ የመጀመሪያውን ጥያቄና የሰጠኸውን መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ተጨማሪ ግልጽ ማብራሪያ ከነማስረጃው በአማርኛ ስጥ።`
-    : `የፍለጋ ዘርፍ: ${cat}\nርዕስ / ጥያቄ: "${cleanQuery}"\nስለዚህ ጉዳይ በኢትዮጵያ ኦርቶዶክስ ተዋሕዶ እምነት መሠረት (ከመጽሐፍ ቅዱስ፣ ከነገረ መለኮት/ምሥጢራት፣ ከአበው ትምህርት፣ ከፍትሐ ነገሥት፣ ከገድላት/ታሪክ እና ከሥርዓተ ቤተክርስቲያን አንጻር) የተሟላ፣ ግልጽ እና ተጨባጭ ማብራሪያ ከነማስረጃው በአማርኛ አቅርብ።`;
-  const cacheKey = `search:${cat}:${cleanQuery.toLowerCase()}`;
-  await streamWithGemini(userPrompt, ORTHODOX_UNIFIED_SYSTEM_INSTRUCTION, res, cacheKey, history);
+    ? `የፍለጋ ዘርፍ: ${cat}\nተከታይ ጥያቄ: "${cleanQuery}"\nከላይ የመጀመሪያውን ጥያቄና መልስ ሳትረሳ ከእርሱ ጋር አያይዘህ ግልጽ ተጨማሪ ማብራሪያ ከነማስረጃው በአማርኛ ስጥ።`
+    : `የፍለጋ ዘርፍ: ${cat}\nርዕስ: "${cleanQuery}"\nበኢትዮጵያ ኦርቶዶክስ ተዋሕዶ አስተምህሮ መሠረት ዋናውን ትርጉም፣ ቁልፍ ማስረጃ እና አጭር ተግባራዊ መመሪያ በግልጽ አማርኛ ስጥ።`;
+  const cacheKey = `search-v2:${cat}:${cleanQuery.toLowerCase()}`;
+  await streamWithGemini(userPrompt, ORTHODOX_FAST_SEARCH_INSTRUCTION, res, cacheKey, history);
 });
 
 // --- 2B. COMMUNITY ENGAGEMENT (LIKE, SHARE & PHONE CONTACTS DIRECTORY) ---

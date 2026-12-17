@@ -14,7 +14,12 @@ import {
   X,
   RotateCcw,
 } from 'lucide-react';
-import { GeminiChatTurn, streamOrthodoxSearch, streamSpiritualCounsel } from '../services/api';
+import {
+  GeminiChatTurn,
+  getCachedOrthodoxSearch,
+  streamOrthodoxSearch,
+  streamSpiritualCounsel,
+} from '../services/api';
 import { UserProfile } from '../types';
 import { formatSpiritualText } from '../utils/geezNumerals';
 
@@ -66,10 +71,11 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sharedKey, setSharedKey] = useState<string | null>(null);
 
-  // Fast Orthodox Universal Search with Multi-Turn Follow-up Memory
+  // Ultra-Fast Automatic Orthodox Knowledge Search + Multi-Turn Follow-up Memory
   const [scriptureQuery, setScriptureQuery] = useState('');
+  const [followUpQuery, setFollowUpQuery] = useState('');
   const [searchCategory, setSearchCategory] = useState(SEARCH_CATEGORIES[0]);
-  const [autoSearchEnabled, setAutoSearchEnabled] = useState(false);
+  const [autoSearchEnabled, setAutoSearchEnabled] = useState(true);
   const [searchMessages, setSearchMessages] = useState<
     Array<{ role: 'user' | 'model'; text: string; isError?: boolean; retryQuestion?: string }>
   >([]);
@@ -78,10 +84,12 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   const chatAbortRef = useRef<AbortController | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchLocalCacheRef = useRef<Map<string, string>>(new Map());
-  const chatBottomRef = useRef<HTMLDivElement | null>(null);
-  const searchBottomRef = useRef<HTMLDivElement | null>(null);
+  const lastExecutedSearchKeyRef = useRef<string>('');
+  const chatScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const followUpInputRef = useRef<HTMLInputElement | null>(null);
 
   const presetQuestions = [
     'ሰባቱ ምሥጢራተ ቤተክርስቲያን ምንድን ናቸው?',
@@ -107,13 +115,19 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   ];
 
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = chatScrollContainerRef.current;
+    if (!el) return;
+    requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
   }, [conversation]);
 
   useEffect(() => {
-    if (searchMessages.length > 0) {
-      searchBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
+    const el = searchScrollContainerRef.current;
+    if (!el || searchMessages.length === 0) return;
+    requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
   }, [searchMessages]);
 
   const handleAsk = async (userQuestion?: string) => {
@@ -176,25 +190,28 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
         return copy;
       });
     } finally {
-      setLoading(false);
+      if (chatAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
   };
 
   const executeOrthodoxSearch = async (
     queryText: string,
     cat = searchCategory,
-    options?: { resetThread?: boolean; keepInput?: boolean }
+    options?: { resetThread?: boolean; keepInput?: boolean; isFollowUp?: boolean }
   ) => {
     const clean = queryText.trim();
     if (clean.length < 2) return;
 
+    const resetThread = Boolean(options?.resetThread);
     const isRetryingLastError =
-      !options?.resetThread &&
+      !resetThread &&
       searchMessages.length >= 2 &&
       Boolean(searchMessages[searchMessages.length - 1]?.isError) &&
       searchMessages[searchMessages.length - 1]?.retryQuestion === clean;
 
-    const baseMessages = options?.resetThread
+    const baseMessages = resetThread
       ? []
       : isRetryingLastError
       ? searchMessages.slice(0, -2)
@@ -205,13 +222,19 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
 
     const localKey = `${cat}:${clean.toLowerCase()}`;
     if (history.length === 0) {
-      const cached = searchLocalCacheRef.current.get(localKey);
-      if (cached) {
+      lastExecutedSearchKeyRef.current = localKey;
+      const memCached = searchLocalCacheRef.current.get(localKey);
+      const storageCached = memCached ?? getCachedOrthodoxSearch(cat, clean);
+      if (storageCached) {
+        searchAbortRef.current?.abort();
+        searchLocalCacheRef.current.set(localKey, storageCached);
+        setScriptureLoading(false);
         setSearchMessages([
           { role: 'user', text: clean },
-          { role: 'model', text: cached },
+          { role: 'model', text: storageCached },
         ]);
-        if (!options?.keepInput) setScriptureQuery('');
+        if (options?.isFollowUp) setFollowUpQuery('');
+        else if (!options?.keepInput) setScriptureQuery('');
         return;
       }
     }
@@ -220,7 +243,9 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
     const controller = new AbortController();
     searchAbortRef.current = controller;
 
-    if (!options?.keepInput) {
+    if (options?.isFollowUp) {
+      setFollowUpQuery('');
+    } else if (!options?.keepInput) {
       setScriptureQuery('');
     }
     setScriptureLoading(true);
@@ -236,6 +261,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
         clean,
         cat,
         (accumulated) => {
+          if (searchAbortRef.current !== controller) return;
           setSearchMessages((prev) => {
             const copy = [...prev];
             if (copy.length > 0 && copy[copy.length - 1].role === 'model') {
@@ -251,7 +277,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
         searchLocalCacheRef.current.set(localKey, finalAccumulated);
       }
     } catch (err: any) {
-      if (err?.name === 'AbortError') return;
+      if (err?.name === 'AbortError' || searchAbortRef.current !== controller) return;
       setSearchMessages((prev) => {
         const copy = [...prev];
         if (copy.length > 0 && copy[copy.length - 1].role === 'model') {
@@ -265,26 +291,42 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
         return copy;
       });
     } finally {
-      setScriptureLoading(false);
+      if (searchAbortRef.current === controller) {
+        setScriptureLoading(false);
+      }
     }
   };
 
-  // Optional Automatic Debounced Search (only for fresh initial search so follow-ups don't fire mid-typing)
+  // Automatic Instant Debounced Search (triggers on every new typed query >= 2 chars, even with prior results shown)
   useEffect(() => {
-    if (!autoSearchEnabled || searchMessages.length > 0) return;
+    if (!autoSearchEnabled) return;
     const trimmed = scriptureQuery.trim();
-    if (trimmed.length < 5) return;
+    if (trimmed.length < 2) return;
+    const key = `${searchCategory}:${trimmed.toLowerCase()}`;
+    if (key === lastExecutedSearchKeyRef.current) return;
+
+    const hasInstantLocal =
+      searchLocalCacheRef.current.has(key) || Boolean(getCachedOrthodoxSearch(searchCategory, trimmed));
+    const delayMs = hasInstantLocal ? 0 : 350;
+
     const timer = setTimeout(() => {
-      executeOrthodoxSearch(trimmed, searchCategory, { keepInput: true });
-    }, 1500);
+      executeOrthodoxSearch(trimmed, searchCategory, { resetThread: true, keepInput: true });
+    }, delayMs);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scriptureQuery, searchCategory, autoSearchEnabled, searchMessages.length]);
+  }, [scriptureQuery, searchCategory, autoSearchEnabled]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (scriptureLoading) return;
-    executeOrthodoxSearch(scriptureQuery, searchCategory);
+    const clean = scriptureQuery.trim();
+    if (clean.length < 2) return;
+    executeOrthodoxSearch(clean, searchCategory, { resetThread: true, keepInput: true });
+  };
+
+  const handleFollowUpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (scriptureLoading || !followUpQuery.trim()) return;
+    executeOrthodoxSearch(followUpQuery, searchCategory, { resetThread: false, isFollowUp: true });
   };
 
   const handleSpeech = (text: string) => {
@@ -346,13 +388,18 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
   };
 
   const handleClearSearch = () => {
+    searchAbortRef.current?.abort();
+    lastExecutedSearchKeyRef.current = '';
     setScriptureQuery('');
+    setScriptureLoading(false);
     searchInputRef.current?.focus();
   };
 
   const handleResetSearchThread = () => {
     searchAbortRef.current?.abort();
+    lastExecutedSearchKeyRef.current = '';
     setScriptureQuery('');
+    setFollowUpQuery('');
     setSearchMessages([]);
     setScriptureLoading(false);
     searchInputRef.current?.focus();
@@ -438,7 +485,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
         {/* Left Column (7 cols): Interactive Streaming Dialogue */}
         <div className="lg:col-span-7 flex flex-col h-[640px] rounded-2xl bg-stone-900/70 border border-amber-900/40 overflow-hidden shadow-xl">
           {/* Conversation Stream */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          <div ref={chatScrollContainerRef} className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
             {conversation.map((msg, idx) => (
               <div
                 key={idx}
@@ -528,7 +575,6 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                 </div>
               </div>
             ))}
-            <div ref={chatBottomRef} />
           </div>
 
           {/* Quick Preset Questions */}
@@ -609,7 +655,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
             </div>
 
             <p className="text-xs text-stone-300 font-semibold">
-              መጽሐፍ ቅዱስ፣ አዕማደ ምሥጢር፣ ፍትሐ ነገሥት፣ ገድለ ቅዱሳን፣ ቅዳሴ፣ በዓላትና አጽዋማት — መጀመሪያ ከፈለጉ በኋላ የቀደመውን መልስ ሳይረሳ ተጨማሪ ጥያቄ መጠየቅ ይችላሉ!
+              መጻፍ ሲጀምሩ መልሱን በራሱ (Automatically) በፍጥነት ያመነጫል — ከታችም የቀደመውን መልስ ሳይረሳ ተጨማሪ ጥያቄ መጠየቅ ይችላሉ።
             </p>
 
             {/* Category Selector */}
@@ -633,11 +679,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                   type="text"
                   value={scriptureQuery}
                   onChange={(e) => setScriptureQuery(e.target.value)}
-                  placeholder={
-                    searchMessages.length > 0
-                      ? 'ተጨማሪ ጥያቄ ይጠይቁ (የመጀመሪያውን ጥያቄና መልስ ሳይረሳ)...'
-                      : 'ቃል ወይም ርዕስ ይጻፉ (ምሳሌ፡ ሥላሴ፣ ጥምቀት፣ ኪዳነ ምሕረት...)'
-                  }
+                  placeholder="ርዕስ ወይም ቃል ይጻፉ (ምሳሌ፡ ሥላሴ፣ ጾም፣ ጥምቀት...) — በራሱ ያመነጫል"
                   className="w-full bg-stone-950 border border-stone-700 rounded-xl pl-9 pr-20 py-2.5 text-sm text-stone-100 placeholder-stone-500 focus:outline-none focus:border-amber-500"
                 />
                 {scriptureQuery.length > 0 && (
@@ -654,20 +696,23 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
               </div>
               <button
                 type="submit"
-                disabled={scriptureLoading || !scriptureQuery.trim()}
+                disabled={scriptureQuery.trim().length < 2}
                 className="px-4 py-2.5 rounded-xl bg-amber-700 hover:bg-amber-600 border border-amber-500 text-stone-950 text-xs font-extrabold disabled:opacity-50 transition shrink-0"
               >
-                {searchMessages.length > 0 ? 'ተጨማሪ ጠይቅ' : 'ፈልግ'}
+                ፈልግ
               </button>
             </form>
 
-            {/* Quick Tap Topics (starts a fresh topic search) */}
+            {/* Quick Tap Topics (starts a fresh topic search automatically & shows in input) */}
             <div className="flex flex-wrap gap-1.5">
               {quickSearchTopics.map((qt) => (
                 <button
                   key={qt}
                   type="button"
-                  onClick={() => executeOrthodoxSearch(qt, searchCategory, { resetThread: true })}
+                  onClick={() => {
+                    setScriptureQuery(qt);
+                    executeOrthodoxSearch(qt, searchCategory, { resetThread: true, keepInput: true });
+                  }}
                   className="px-2.5 py-1 rounded-lg bg-stone-950 hover:bg-amber-950/60 border border-stone-800 hover:border-amber-600/50 text-[11px] text-amber-200 font-bold transition"
                 >
                   {qt}
@@ -680,7 +725,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-amber-950/40 border border-amber-800/40 text-[11px]">
                   <span className="text-amber-200 font-bold">
-                    የቀድሞውን ጥያቄና መልስ ያስታውሳል — ተጨማሪ ጥያቄ መጠየቅ ይችላሉ
+                    የቀድሞውን ጥያቄና መልስ ያስታውሳል — ተጨማሪ ጥያቄ ከታች መጠየቅ ይችላሉ
                   </span>
                   <button
                     type="button"
@@ -692,7 +737,10 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                   </button>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-stone-950 border border-stone-800 space-y-3 max-h-[380px] overflow-y-auto">
+                <div
+                  ref={searchScrollContainerRef}
+                  className="p-3.5 rounded-xl bg-stone-950 border border-stone-800 space-y-3 max-h-[380px] overflow-y-auto"
+                >
                   {searchMessages.map((item, idx) =>
                     item.role === 'user' ? (
                       <div key={idx} className="flex justify-end">
@@ -706,8 +754,9 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                           {item.text ? (
                             formatSpiritualText(item.text)
                           ) : (
-                            <span className="text-amber-300 animate-pulse text-xs">
-                              ከኦርቶዶክስ እውቀት ማህደር በፍጥነት በማምጣት ላይ...
+                            <span className="text-amber-300 animate-pulse text-xs inline-flex items-center gap-1.5">
+                              <Sparkles className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                              ከኦርቶዶክስ እውቀት ማህደር በፍጥነት በማመንጨት ላይ...
                             </span>
                           )}
                         </div>
@@ -756,22 +805,42 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
                       </div>
                     )
                   )}
-                  <div ref={searchBottomRef} />
                 </div>
 
-                {/* Quick Follow-Up Questions (preserves current context) */}
+                {/* Quick Follow-Up Chips & Inline Contextual Follow-up Input */}
                 {!scriptureLoading && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {followUpPrompts.map((fp) => (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {followUpPrompts.map((fp) => (
+                        <button
+                          key={fp}
+                          type="button"
+                          onClick={() =>
+                            executeOrthodoxSearch(fp, searchCategory, { resetThread: false, isFollowUp: true })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-amber-950/50 hover:bg-amber-900/70 border border-amber-700/50 text-[11px] text-amber-200 font-bold transition"
+                        >
+                          + {fp}
+                        </button>
+                      ))}
+                    </div>
+                    <form onSubmit={handleFollowUpSubmit} className="flex gap-1.5">
+                      <input
+                        ref={followUpInputRef}
+                        type="text"
+                        value={followUpQuery}
+                        onChange={(e) => setFollowUpQuery(e.target.value)}
+                        placeholder="ተከታይ ጥያቄ ይጻፉ (ያለፈውን መልስ ሳይረሳ)..."
+                        className="flex-1 bg-stone-950 border border-stone-700 rounded-xl px-3 py-2 text-xs text-stone-100 placeholder-stone-500 focus:outline-none focus:border-amber-500"
+                      />
                       <button
-                        key={fp}
-                        type="button"
-                        onClick={() => executeOrthodoxSearch(fp, searchCategory)}
-                        className="px-2.5 py-1 rounded-lg bg-amber-950/50 hover:bg-amber-900/70 border border-amber-700/50 text-[11px] text-amber-200 font-bold transition"
+                        type="submit"
+                        disabled={scriptureLoading || !followUpQuery.trim()}
+                        className="px-3 py-2 rounded-xl bg-amber-800 hover:bg-amber-700 border border-amber-600/60 text-amber-100 text-xs font-extrabold disabled:opacity-50 transition shrink-0"
                       >
-                        + {fp}
+                        ተጨማሪ ጠይቅ
                       </button>
-                    ))}
+                    </form>
                   </div>
                 )}
 
@@ -789,7 +858,7 @@ export const SpiritualAIAdvisor: React.FC<SpiritualAIAdvisorProps> = ({ user }) 
               </div>
             ) : (
               <div className="p-3.5 rounded-xl bg-stone-950/70 border border-stone-800 text-xs text-stone-300 space-y-2">
-                <p className="font-extrabold text-amber-300">በቀላሉ ጠቅ አድርገው መፈለግ የሚችሉባቸው ርዕሶች፡</p>
+                <p className="font-extrabold text-amber-300">በቀላሉ ጠቅ አድርገው ወይም መጻፍ ሲጀምሩ በራሱ ያመነጫል፡</p>
                 <ul className="space-y-1 list-disc list-inside font-bold">
                   <li>ምሥጢረ ሥላሴና አምስቱ አዕማደ ምሥጢር</li>
                   <li>ሰባቱ ምሥጢራተ ቤተክርስቲያን</li>

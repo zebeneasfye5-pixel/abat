@@ -22,7 +22,7 @@ app.use(express.json({ limit: '10mb' }));
 // Enable CORS so separate frontend hosts (e.g., Vercel) can talk to this Render backend when VITE_API_URL is set
 app.use((req: Request, res: Response, next) => {
   res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.header('Permissions-Policy', 'camera=(*), microphone=(*), display-capture=(*)');
   if (req.method === 'OPTIONS') {
@@ -302,27 +302,7 @@ function syncAndOrganizeMemberDirectory(targetDb: DatabaseSchema): MemberDirecto
     return rec;
   };
 
-  // 1. Preserve any historical directory records first (reset dynamic counters before recounting)
-  for (const prev of targetDb.memberDirectory || []) {
-    if (!prev || typeof prev !== 'object') continue;
-    const rec = ensureEntry(
-      String(prev.phone || ''),
-      String(prev.secularName || ''),
-      String(prev.spiritualName || ''),
-      String(prev.id || '')
-    );
-    if (prev.email && !rec.email) rec.email = String(prev.email);
-    if (prev.role) rec.role = prev.role;
-    if (prev.confessorPriest) rec.confessorPriest = prev.confessorPriest;
-    if (prev.confessionStage) rec.confessionStage = prev.confessionStage;
-    if (Array.isArray(prev.sources)) {
-      for (const s of prev.sources) {
-        if (s && !rec.sources.includes(s)) rec.sources.push(s);
-      }
-    }
-  }
-
-  // 2. Registered Users (primary authority for secular + spiritual names, role, stage, phone)
+  // 1. Registered Users FIRST (primary authority for secularName, spiritualName, role, stage, phone)
   for (const u of targetDb.users || []) {
     const rec = ensureEntry(u.phone || '', u.fullName || '', u.baptismalName || '', u.id);
     rec.id = u.id;
@@ -334,9 +314,49 @@ function syncAndOrganizeMemberDirectory(targetDb: DatabaseSchema): MemberDirecto
     rec.confessorPriest = u.confessorPriest || rec.confessorPriest;
     rec.confessionStage = u.confessionStage || rec.confessionStage;
     rec.lastUpdatedAt = u.createdAt || nowIso;
+    const regSrc = u.id.startsWith('fb-') || (u.email && !u.passwordHash) ? 'Google / Cloud' : 'የተመዘገበ አካውንት';
+    if (!rec.sources.includes(regSrc)) rec.sources.push(regSrc);
     if (!rec.sources.includes('የተመዘገበ አካውንት')) rec.sources.push('የተመዘገበ አካውንት');
-    const finalKey = normalizePhoneLookupKey(rec.phone) ? `p:${normalizePhoneLookupKey(rec.phone)}` : `n:${(rec.secularName || rec.spiritualName || rec.id).toLowerCase()}`;
+    const finalKey = normalizePhoneLookupKey(rec.phone)
+      ? `p:${normalizePhoneLookupKey(rec.phone)}`
+      : `id:${rec.id}`;
+    if (!byKey.has(finalKey)) {
+      byKey.set(finalKey, rec);
+    }
     registerKeys(finalKey, rec);
+  }
+
+  // 2. Preserve any historical / cloud-synced directory records not in db.users
+  for (const prev of targetDb.memberDirectory || []) {
+    if (!prev || typeof prev !== 'object') continue;
+    if (prev.id && idToKey.has(prev.id)) {
+      const existingRec = byKey.get(idToKey.get(prev.id)!);
+      if (existingRec) {
+        if (prev.email && !existingRec.email) existingRec.email = String(prev.email);
+        if (Array.isArray(prev.sources)) {
+          for (const s of prev.sources) {
+            if (s && !existingRec.sources.includes(s)) existingRec.sources.push(s);
+          }
+        }
+      }
+      continue;
+    }
+    const rec = ensureEntry(
+      String(prev.phone || ''),
+      String(prev.secularName || ''),
+      String(prev.spiritualName || ''),
+      String(prev.id || '')
+    );
+    if (prev.email && !rec.email) rec.email = String(prev.email);
+    if (prev.role && rec.role === 'child') rec.role = prev.role;
+    if (prev.confessorPriest) rec.confessorPriest = prev.confessorPriest;
+    if (prev.confessionStage) rec.confessionStage = prev.confessionStage;
+    if (prev.lastUpdatedAt) rec.lastUpdatedAt = prev.lastUpdatedAt;
+    if (Array.isArray(prev.sources)) {
+      for (const s of prev.sources) {
+        if (s && !rec.sources.includes(s)) rec.sources.push(s);
+      }
+    }
   }
 
   // 3. Confession Bookings (merges secular childName, baptismalName, phone & booking count)
@@ -371,7 +391,28 @@ function syncAndOrganizeMemberDirectory(targetDb: DatabaseSchema): MemberDirecto
     }
   }
 
-  const organized = Array.from(byKey.values()).sort((a, b) => {
+  // Deduplicate by member id or normalized phone in case a key shifted
+  const deduped = new Map<string, MemberDirectoryRecord>();
+  for (const rec of byKey.values()) {
+    const dedupKey = normalizePhoneLookupKey(rec.phone) ? `p:${normalizePhoneLookupKey(rec.phone)}` : `id:${rec.id}`;
+    const existing = deduped.get(dedupKey);
+    if (!existing) {
+      deduped.set(dedupKey, rec);
+    } else {
+      if (rec.secularName && !existing.secularName) existing.secularName = rec.secularName;
+      if (rec.spiritualName && (!existing.spiritualName || existing.spiritualName === 'የንስሐ ልጅ')) {
+        existing.spiritualName = rec.spiritualName;
+      }
+      if (rec.email && !existing.email) existing.email = rec.email;
+      for (const s of rec.sources) {
+        if (s && !existing.sources.includes(s)) existing.sources.push(s);
+      }
+      existing.confessionCount = Math.max(existing.confessionCount, rec.confessionCount);
+      existing.walletTotalGiven = Math.max(existing.walletTotalGiven, rec.walletTotalGiven);
+    }
+  }
+
+  const organized = Array.from(deduped.values()).sort((a, b) => {
     const rolePriority = (r: StoredUser['role']) => (r === 'priest' ? 0 : r === 'admin' ? 1 : r === 'deacon' ? 2 : 3);
     const diff = rolePriority(a.role) - rolePriority(b.role);
     if (diff !== 0) return diff;
@@ -1367,6 +1408,166 @@ app.post('/api/auth/restore', (req: Request, res: Response) => {
   });
 });
 
+// Verify Firebase Google ID Token cryptographically (no IAM/Admin SDK required) & bridge to server session + member directory
+const FIREBASE_PROJECT_ID = (() => {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      if (cfg?.projectId) return String(cfg.projectId);
+    }
+  } catch {}
+  return process.env.FIREBASE_PROJECT_ID?.trim() || 'vibrant-tape-qf6jr';
+})();
+const BOOTSTRAPPED_ADMIN_EMAIL = 'zebeneasfye5@gmail.com';
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedGoogleCerts && cachedGoogleCerts.expiresAt > now) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+  if (!resp.ok) {
+    throw new Error('Failed to fetch Google Firebase public certificates');
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600 * 1000;
+  cachedGoogleCerts = { certs, expiresAt: now + maxAgeMs };
+  return certs;
+}
+
+async function verifyFirebaseGoogleIdToken(idToken: string): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  name: string;
+}> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('Invalid Firebase ID token format');
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8')) as { alg?: string; kid?: string };
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as Record<string, any>;
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported Firebase token algorithm');
+  }
+  const certs = await getFirebasePublicCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    throw new Error('Unknown Firebase signing key');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const isSigValid = verifier.verify(certPem, Buffer.from(signatureB64, 'base64url'));
+  if (!isSigValid) {
+    throw new Error('Invalid Firebase token signature');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error('Firebase token audience mismatch');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error('Firebase token issuer mismatch');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Firebase token expired');
+  }
+  const uid = String(payload.sub || payload.user_id || '').trim();
+  const email = String(payload.email || '').trim().toLowerCase();
+  const emailVerified = Boolean(payload.email_verified);
+  if (!uid || !email || !emailVerified) {
+    throw new Error('Verified Google account email is required');
+  }
+  return {
+    uid,
+    email,
+    emailVerified,
+    name: String(payload.name || email.split('@')[0] || 'ተጠቃሚ').trim(),
+  };
+}
+
+app.post('/api/auth/firebase-session', async (req: Request, res: Response) => {
+  const { idToken, fullName, baptismalName, phone, confessorPriest, confessionStage, role } = req.body || {};
+  if (!idToken || typeof idToken !== 'string') {
+    res.status(400).json({ error: 'Firebase idToken አልቀረበም።' });
+    return;
+  }
+
+  try {
+    const verified = await verifyFirebaseGoogleIdToken(idToken);
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    const phoneKey = normalizePhoneLookupKey(cleanPhone);
+
+    let existing = db.users.find(
+      (u) =>
+        u.id === verified.uid ||
+        u.id === `fb-${verified.uid}` ||
+        (u.email && u.email.toLowerCase() === verified.email) ||
+        (phoneKey && normalizePhoneLookupKey(u.phone) === phoneKey)
+    );
+
+    const isBootAdmin = verified.email === BOOTSTRAPPED_ADMIN_EMAIL;
+    const requestedStage = ['ጀማሪ', 'መካከለኛ', 'የበረታ/የቆረበ'].includes(confessionStage)
+      ? (confessionStage as StoredUser['confessionStage'])
+      : undefined;
+
+    if (!existing) {
+      const cleanSecular = String(fullName || verified.name || 'የንስሐ ልጅ').trim();
+      const cleanBaptismal = String(baptismalName || cleanSecular).trim();
+      const resolvedRole: StoredUser['role'] = isBootAdmin
+        ? 'admin'
+        : role === 'priest' || role === 'deacon'
+        ? role
+        : 'child';
+
+      existing = {
+        id: verified.uid,
+        fullName: cleanSecular,
+        baptismalName: cleanBaptismal,
+        phone: cleanPhone,
+        email: verified.email,
+        passwordHash: '',
+        passwordSalt: '',
+        role: resolvedRole,
+        confessorPriest: String(confessorPriest || 'ቀሲስ ሄኖክ').trim(),
+        confessionStage: requestedStage || 'ጀማሪ',
+        avatarSeed: cleanBaptismal || verified.uid,
+        createdAt: new Date().toISOString(),
+      };
+      db.users.push(existing);
+    } else {
+      if (isBootAdmin) existing.role = 'admin';
+      if (!existing.email) existing.email = verified.email;
+      if (typeof fullName === 'string' && fullName.trim()) existing.fullName = fullName.trim();
+      if (typeof baptismalName === 'string' && baptismalName.trim()) existing.baptismalName = baptismalName.trim();
+      if (cleanPhone) existing.phone = cleanPhone;
+      if (typeof confessorPriest === 'string' && confessorPriest.trim()) {
+        existing.confessorPriest = confessorPriest.trim();
+      }
+      if (requestedStage) existing.confessionStage = requestedStage;
+    }
+
+    const token = createSignedSessionToken(existing);
+    const recoveryRecord = createSignedRecoveryRecord(existing);
+    db.sessions[token] = existing.id;
+    saveDatabase();
+
+    res.json({
+      token,
+      recoveryRecord,
+      user: sanitizeUser(existing),
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Firebase መግቢያ ማረጋገጥ አልተቻለም።' });
+  }
+});
+
 app.get('/api/auth/me', (req: Request, res: Response) => {
   const user = getAuthenticatedUser(req);
   if (!user) {
@@ -1904,6 +2105,186 @@ app.post('/api/admin/organize-members', (req: Request, res: Response) => {
   saveDatabase();
   res.json({
     success: true,
+    members: db.memberDirectory,
+    updatedAt: db.memberDirectoryUpdatedAt || new Date().toISOString(),
+    stats: buildMemberDirectoryStats(db.memberDirectory),
+  });
+});
+
+app.post('/api/admin/sync-members', (req: Request, res: Response) => {
+  const adminUser = requirePriestOrAdmin(req, res);
+  if (!adminUser) return;
+
+  const incoming = Array.isArray(req.body?.members) ? req.body.members.slice(0, 1000) : [];
+  let changed = false;
+
+  for (const item of incoming) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || item.memberId || '').trim();
+    const secularName = String(item.secularName || item.fullName || '').trim();
+    const spiritualName = String(item.spiritualName || item.baptismalName || '').trim();
+    const phone = String(item.phone || '').trim();
+    const email = String(item.email || '').trim().toLowerCase();
+    const role = (['child', 'deacon', 'priest', 'admin'].includes(item.role) ? item.role : 'child') as StoredUser['role'];
+    const confessorPriest = String(item.confessorPriest || 'ቀሲስ ሄኖክ').trim();
+    const confessionStage = (['ጀማሪ', 'መካከለኛ', 'የበረታ/የቆረበ'].includes(item.confessionStage)
+      ? item.confessionStage
+      : 'ጀማሪ') as StoredUser['confessionStage'];
+    const sources: string[] = Array.isArray(item.sources)
+      ? item.sources.filter((s: unknown) => typeof s === 'string').slice(0, 10)
+      : [];
+
+    if (!secularName && !spiritualName && !phone && !email) continue;
+
+    const phoneKey = normalizePhoneLookupKey(phone);
+    // Sync registered user records into db.users if missing or newly updated with missing phone/name
+    const existingUser = db.users.find(
+      (u) =>
+        (id && u.id === id) ||
+        (email && u.email && u.email.toLowerCase() === email) ||
+        (phoneKey && normalizePhoneLookupKey(u.phone) === phoneKey)
+    );
+
+    if (!existingUser && (sources.includes('የተመዘገበ አካውንት') || sources.includes('Google / Firestore') || sources.includes('Firestore') || email)) {
+      db.users.push({
+        id: id || `mem-${crypto.randomUUID().slice(0, 8)}`,
+        fullName: secularName || spiritualName || 'ተጠቃሚ',
+        baptismalName: spiritualName || secularName || 'ተጠቃሚ',
+        phone,
+        email,
+        passwordHash: '',
+        passwordSalt: '',
+        role,
+        confessorPriest,
+        confessionStage,
+        avatarSeed: spiritualName || secularName || 'QH',
+        createdAt: String(item.lastUpdatedAt || new Date().toISOString()),
+      });
+      changed = true;
+    } else if (existingUser) {
+      if (secularName && (!existingUser.fullName || existingUser.fullName === 'ተጠቃሚ' || existingUser.fullName === 'የንስሐ ልጅ')) {
+        existingUser.fullName = secularName;
+        changed = true;
+      }
+      if (spiritualName && (!existingUser.baptismalName || existingUser.baptismalName === existingUser.fullName || existingUser.baptismalName === 'የንስሐ ልጅ')) {
+        existingUser.baptismalName = spiritualName;
+        changed = true;
+      }
+      if (phone && !existingUser.phone) {
+        existingUser.phone = phone;
+        changed = true;
+      }
+      if (email && !existingUser.email) {
+        existingUser.email = email;
+        changed = true;
+      }
+    }
+
+    // Ensure record also stays in memberDirectory history
+    const dirMatch = db.memberDirectory.find(
+      (m) =>
+        (id && m.id === id) ||
+        (email && m.email && m.email.toLowerCase() === email) ||
+        (phoneKey && normalizePhoneLookupKey(m.phone) === phoneKey)
+    );
+    if (!dirMatch) {
+      db.memberDirectory.push({
+        id: id || `mem-${crypto.randomUUID().slice(0, 8)}`,
+        secularName: secularName || spiritualName,
+        spiritualName: spiritualName || secularName,
+        phone,
+        email,
+        role,
+        confessorPriest,
+        confessionStage,
+        sources: sources.length > 0 ? sources : ['Cloud Sync'],
+        confessionCount: Number(item.confessionCount || 0),
+        walletTotalGiven: Number(item.walletTotalGiven || 0),
+        lastUpdatedAt: String(item.lastUpdatedAt || new Date().toISOString()),
+      });
+      changed = true;
+    } else {
+      if (secularName && !dirMatch.secularName) {
+        dirMatch.secularName = secularName;
+        changed = true;
+      }
+      if (spiritualName && !dirMatch.spiritualName) {
+        dirMatch.spiritualName = spiritualName;
+        changed = true;
+      }
+      if (phone && !dirMatch.phone) {
+        dirMatch.phone = phone;
+        changed = true;
+      }
+      for (const s of sources) {
+        if (s && !dirMatch.sources.includes(s)) {
+          dirMatch.sources.push(s);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    saveDatabase();
+  } else {
+    syncAndOrganizeMemberDirectory(db);
+  }
+
+  res.json({
+    success: true,
+    members: db.memberDirectory,
+    updatedAt: db.memberDirectoryUpdatedAt || new Date().toISOString(),
+    stats: buildMemberDirectoryStats(db.memberDirectory),
+  });
+});
+
+app.patch('/api/admin/members/:id', (req: Request, res: Response) => {
+  const adminUser = requirePriestOrAdmin(req, res);
+  if (!adminUser) return;
+
+  const { id } = req.params;
+  const { secularName, spiritualName, phone, role, confessorPriest, confessionStage } = req.body || {};
+
+  const targetUser = db.users.find((u) => u.id === id);
+  const targetDir = db.memberDirectory.find((m) => m.id === id);
+
+  if (!targetUser && !targetDir) {
+    res.status(404).json({ error: 'አባሉ በመዝገቡ ውስጥ አልተገኘም።' });
+    return;
+  }
+
+  if (targetUser) {
+    if (typeof secularName === 'string' && secularName.trim()) targetUser.fullName = secularName.trim();
+    if (typeof spiritualName === 'string' && spiritualName.trim()) targetUser.baptismalName = spiritualName.trim();
+    if (typeof phone === 'string') targetUser.phone = phone.trim();
+    if (role && ['child', 'deacon', 'priest', 'admin'].includes(role) && adminUser.role === 'admin') {
+      targetUser.role = role;
+    }
+    if (typeof confessorPriest === 'string' && confessorPriest.trim()) targetUser.confessorPriest = confessorPriest.trim();
+    if (confessionStage && ['ጀማሪ', 'መካከለኛ', 'የበረታ/የቆረበ'].includes(confessionStage)) {
+      targetUser.confessionStage = confessionStage;
+    }
+  }
+
+  if (targetDir) {
+    if (typeof secularName === 'string' && secularName.trim()) targetDir.secularName = secularName.trim();
+    if (typeof spiritualName === 'string' && spiritualName.trim()) targetDir.spiritualName = spiritualName.trim();
+    if (typeof phone === 'string') targetDir.phone = phone.trim();
+    if (role && ['child', 'deacon', 'priest', 'admin'].includes(role) && adminUser.role === 'admin') {
+      targetDir.role = role;
+    }
+    if (typeof confessorPriest === 'string' && confessorPriest.trim()) targetDir.confessorPriest = confessorPriest.trim();
+    if (typeof confessionStage === 'string' && confessionStage.trim()) targetDir.confessionStage = confessionStage.trim();
+    targetDir.lastUpdatedAt = new Date().toISOString();
+  }
+
+  saveDatabase();
+  const updatedMember = db.memberDirectory.find((m) => m.id === id) || targetDir;
+
+  res.json({
+    success: true,
+    member: updatedMember,
     members: db.memberDirectory,
     updatedAt: db.memberDirectoryUpdatedAt || new Date().toISOString(),
     stats: buildMemberDirectoryStats(db.memberDirectory),

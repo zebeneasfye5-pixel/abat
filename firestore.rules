@@ -98,6 +98,59 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAbatMemberRegistry(data) {
+      return data.keys().hasAll([
+          'memberId',
+          'secularName',
+          'spiritualName',
+          'phone',
+          'email',
+          'role',
+          'confessorPriest',
+          'confessionStage',
+          'sources',
+          'confessionCount',
+          'walletTotalGiven',
+          'registeredAtLabel',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'memberId',
+          'secularName',
+          'spiritualName',
+          'phone',
+          'email',
+          'role',
+          'confessorPriest',
+          'confessionStage',
+          'sources',
+          'confessionCount',
+          'walletTotalGiven',
+          'registeredAtLabel',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.memberId)
+        && data.secularName is string && data.secularName.size() <= 120
+        && data.spiritualName is string && data.spiritualName.size() <= 120
+        && data.phone is string && data.phone.size() <= 40
+        && data.email is string && data.email.size() <= 180
+        && data.role in ['child', 'deacon', 'priest', 'admin']
+        && data.confessorPriest is string && data.confessorPriest.size() <= 120
+        && data.confessionStage is string && data.confessionStage.size() <= 64
+        && data.sources is list && data.sources.size() <= 10
+        && (data.sources.size() == 0 || (data.sources[0] is string && data.sources[0].size() <= 64))
+        && data.confessionCount is number && data.confessionCount >= 0 && data.confessionCount <= 100000
+        && data.walletTotalGiven is number && data.walletTotalGiven >= 0 && data.walletTotalGiven <= 1000000000
+        && data.registeredAtLabel is string && data.registeredAtLabel.size() <= 64
+        && isValidId(data.updatedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidAbatRoom(data) {
       return data.keys().hasAll([
           'roomId',
@@ -265,7 +318,7 @@ service cloud.firestore {
     // --- 2. USER PROFILES (STRICT PII ISOLATION) ---
     match /abat_users/{userId} {
       allow get: if isValidId(userId) && isVerifiedUser() && (isOwner(userId) || isAdmin());
-      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || isBootstrappedAdmin());
+      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || isAdmin());
 
       allow create: if isVerifiedUser()
         && isValidId(userId)
@@ -316,6 +369,47 @@ service cloud.firestore {
         );
 
       allow delete: if isVerifiedUser() && isValidId(userId) && isAdmin();
+    }
+
+    // --- 2B. PERMANENT MEMBER REGISTRY (PRIEST & ADMIN ONLY - STRICT PII ISOLATION) ---
+    match /abat_member_registry/{memberId} {
+      allow get: if isValidId(memberId) && isVerifiedUser() && isAdmin();
+      allow list: if isVerifiedUser() && isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(memberId)
+        && isValidAbatMemberRegistry(incoming())
+        && isAdmin()
+        && incoming().memberId == memberId
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(memberId)
+        && isValidAbatMemberRegistry(incoming())
+        && isAdmin()
+        && incoming().memberId == existing().memberId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'secularName',
+          'spiritualName',
+          'phone',
+          'email',
+          'role',
+          'confessorPriest',
+          'confessionStage',
+          'sources',
+          'confessionCount',
+          'walletTotalGiven',
+          'registeredAtLabel',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(memberId) && isAdmin();
     }
 
     // --- 3. MEETING ROOMS ---
@@ -373,7 +467,7 @@ service cloud.firestore {
         existing().ownerUid == request.auth.uid || isAdmin()
       );
       allow list: if isVerifiedUser() && (
-        existing().ownerUid == request.auth.uid || isBootstrappedAdmin()
+        existing().ownerUid == request.auth.uid || isAdmin()
       );
 
       allow create: if isVerifiedUser()

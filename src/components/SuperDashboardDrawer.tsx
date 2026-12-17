@@ -27,6 +27,7 @@ import {
   Flame,
   LogIn,
   Lock,
+  Pencil,
 } from 'lucide-react';
 import {
   ConfessionBooking,
@@ -43,6 +44,10 @@ import {
 import {
   fetchMembersDirectory,
   organizeMembersDirectory,
+  syncMembersWithBackend,
+  updateMemberDirectoryRecord,
+  mergeMemberDirectories,
+  syncFirebaseSession,
   updateUserProfile,
   exportDatabaseBackup,
   importDatabaseBackup,
@@ -52,7 +57,11 @@ import {
 import {
   auth,
   isFirebaseBootstrappedAdmin,
+  hasFirestoreAdminAccess,
   fetchAllAbatUsersForAdmin,
+  fetchMemberRegistryFromFirestore,
+  syncMembersToFirestoreRegistry,
+  updateMemberRecordInFirestore,
   updateAbatUserProfile,
   createAbatSchedule,
   publishAbatAnnouncement,
@@ -145,7 +154,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
   });
   const [profileSaved, setProfileSaved] = useState(false);
 
-  // Auto-organized member directory loaded from server (priest/admin only)
+  // Auto-organized member directory loaded from server + Firestore (priest/admin only)
   const [directoryMembers, setDirectoryMembers] = useState<MemberDirectoryRecord[]>([]);
   const [directoryStats, setDirectoryStats] = useState<MemberDirectoryPayload['stats'] | null>(null);
   const [directoryUpdatedAt, setDirectoryUpdatedAt] = useState<string>('');
@@ -153,6 +162,18 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
   const [isOrganizingMembers, setIsOrganizingMembers] = useState(false);
   const [memberNotice, setMemberNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [copiedPhoneId, setCopiedPhoneId] = useState<string | null>(null);
+  const [hasCloudAdmin, setHasCloudAdmin] = useState(false);
+
+  // Inline member editing state
+  const [editingMember, setEditingMember] = useState<MemberDirectoryRecord | null>(null);
+  const [editForm, setEditForm] = useState({
+    secularName: '',
+    spiritualName: '',
+    phone: '',
+    role: 'child' as UserProfile['role'],
+    confessionStage: 'ጀማሪ',
+  });
+  const [isSavingMember, setIsSavingMember] = useState(false);
 
   const [systemStatus, setSystemStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [assemblyNotice, setAssemblyNotice] = useState<string | null>(null);
@@ -167,62 +188,103 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isPriestOrAdmin =
+    hasCloudAdmin ||
     (currentUser.isAuthenticated && (currentUser.role === 'priest' || currentUser.role === 'admin')) ||
     isFirebaseBootstrappedAdmin(auth.currentUser);
 
   useEffect(() => {
     if (isOpen) {
-      if (isPriestOrAdmin) {
-        Promise.all([
-          fetchMembersDirectory().catch(() => null),
-          isFirebaseBootstrappedAdmin(auth.currentUser)
-            ? fetchAllAbatUsersForAdmin().catch(() => [] as UserProfile[])
-            : Promise.resolve([] as UserProfile[]),
-        ]).then(([payload, fbUsers]) => {
-          const baseMembers: MemberDirectoryRecord[] = payload?.members ? [...payload.members] : [];
-          const seenEmails = new Set(baseMembers.map((m) => (m.email || '').toLowerCase()).filter(Boolean));
-          const seenIds = new Set(baseMembers.map((m) => m.id));
-          for (const u of fbUsers) {
-            const em = (u.email || '').toLowerCase();
-            if ((em && seenEmails.has(em)) || seenIds.has(u.id)) continue;
-            baseMembers.push({
-              id: u.id,
-              secularName: u.fullName,
-              spiritualName: u.baptismalName,
-              phone: u.phone,
-              email: u.email,
-              role: u.role,
-              confessorPriest: u.confessorPriest,
-              confessionStage: u.confessionStage,
-              sources: ['Firestore'],
-              confessionCount: 0,
-              walletTotalGiven: 0,
-              lastUpdatedAt: new Date().toISOString(),
-            });
-          }
-          setDirectoryMembers(baseMembers);
-          setDirectoryStats(payload?.stats || null);
-          setDirectoryUpdatedAt(payload?.updatedAt || '');
-        });
-      } else {
+      setActiveTab(initialTab);
+    }
+  }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+
+    const loadAndAutoSyncDirectory = async () => {
+      const cloudAdmin = await hasFirestoreAdminAccess(auth.currentUser).catch(() => false);
+      if (cancelled) return;
+      setHasCloudAdmin(cloudAdmin);
+
+      const canManage =
+        cloudAdmin ||
+        (currentUser.isAuthenticated && (currentUser.role === 'priest' || currentUser.role === 'admin')) ||
+        isFirebaseBootstrappedAdmin(auth.currentUser);
+
+      if (!canManage) {
         setDirectoryMembers([]);
         setDirectoryStats(null);
         setDirectoryUpdatedAt('');
+        return;
       }
-      setSystemStatus(null);
-      setAssemblyNotice(null);
-      setMemberNotice(null);
-      setProfileForm({
-        fullName: currentUser.fullName || '',
-        baptismalName: currentUser.baptismalName || '',
-        phone: currentUser.phone || '',
-        email: currentUser.email || '',
-        confessorPriest: currentUser.confessorPriest || 'ቀሲስ ሄኖክ',
-        confessionStage: currentUser.confessionStage || 'ጀማሪ',
-        role: currentUser.role || 'child',
-      });
-    }
-  }, [isOpen, currentUser, isPriestOrAdmin]);
+
+      const [payload, fbUsers, cloudRegistry] = await Promise.all([
+        fetchMembersDirectory().catch(() => null),
+        cloudAdmin ? fetchAllAbatUsersForAdmin().catch(() => [] as UserProfile[]) : Promise.resolve([] as UserProfile[]),
+        cloudAdmin
+          ? fetchMemberRegistryFromFirestore().catch(() => [] as MemberDirectoryRecord[])
+          : Promise.resolve([] as MemberDirectoryRecord[]),
+      ]);
+      if (cancelled) return;
+
+      const serverList = payload?.members || [];
+      const { members, stats } = mergeMemberDirectories(serverList, fbUsers, cloudRegistry);
+      setDirectoryMembers(members);
+      setDirectoryStats(stats);
+      setDirectoryUpdatedAt(payload?.updatedAt || new Date().toISOString());
+
+      // Automatic background persistence to BOTH Cloud Firestore and Backend Server
+      if (cloudAdmin && members.length > 0) {
+        syncMembersToFirestoreRegistry(members).catch(() => {});
+      }
+
+      const serverMap = new Map(serverList.map((m) => [m.id, m]));
+      const backendNeedsUpdate =
+        members.length > serverList.length ||
+        members.some((m) => {
+          const prev = serverMap.get(m.id);
+          if (!prev) return true;
+          return (
+            (Boolean(m.phone) && !prev.phone) ||
+            (Boolean(m.secularName) && !prev.secularName) ||
+            (Boolean(m.spiritualName) && (!prev.spiritualName || prev.spiritualName === 'የንስሐ ልጅ'))
+          );
+        });
+
+      if (getAuthToken() && backendNeedsUpdate && members.length > 0) {
+        syncMembersWithBackend(members)
+          .then((synced) => {
+            if (!cancelled && synced) {
+              const finalMerged = mergeMemberDirectories(synced.members || [], fbUsers, cloudRegistry);
+              setDirectoryMembers(finalMerged.members);
+              setDirectoryStats(finalMerged.stats);
+              setDirectoryUpdatedAt(synced.updatedAt || new Date().toISOString());
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    loadAndAutoSyncDirectory();
+    setSystemStatus(null);
+    setAssemblyNotice(null);
+    setMemberNotice(null);
+    setEditingMember(null);
+    setProfileForm({
+      fullName: currentUser.fullName || '',
+      baptismalName: currentUser.baptismalName || '',
+      phone: currentUser.phone || '',
+      email: currentUser.email || '',
+      confessorPriest: currentUser.confessorPriest || 'ቀሲስ ሄኖክ',
+      confessionStage: currentUser.confessionStage || 'ጀማሪ',
+      role: currentUser.role || 'child',
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, currentUser]);
 
   if (!isOpen) return null;
 
@@ -249,6 +311,18 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
           confessionStage: profileForm.confessionStage as any,
         });
         if (!updated) updated = apiUpdated;
+      } else if (auth.currentUser && auth.currentUser.emailVerified) {
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          const synced = await syncFirebaseSession(idToken, {
+            fullName: profileForm.fullName,
+            baptismalName: profileForm.baptismalName,
+            phone: profileForm.phone,
+            confessorPriest: profileForm.confessorPriest,
+            confessionStage: profileForm.confessionStage as any,
+          });
+          if (!updated && synced?.user) updated = synced.user;
+        } catch {}
       }
       if (!updated) {
         if (onOpenAuthModal) onOpenAuthModal();
@@ -372,13 +446,40 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
     setMemberNotice(null);
     setIsOrganizingMembers(true);
     try {
-      const result = await organizeMembersDirectory();
-      setDirectoryMembers(result.members || []);
-      setDirectoryStats(result.stats || null);
-      setDirectoryUpdatedAt(result.updatedAt || '');
+      const cloudAdmin = await hasFirestoreAdminAccess(auth.currentUser).catch(() => false);
+      const [serverOrg, fbUsers, cloudRegistry] = await Promise.all([
+        getAuthToken() ? organizeMembersDirectory().catch(() => null) : Promise.resolve(null),
+        cloudAdmin ? fetchAllAbatUsersForAdmin().catch(() => [] as UserProfile[]) : Promise.resolve([] as UserProfile[]),
+        cloudAdmin
+          ? fetchMemberRegistryFromFirestore().catch(() => [] as MemberDirectoryRecord[])
+          : Promise.resolve([] as MemberDirectoryRecord[]),
+      ]);
+
+      const merged = mergeMemberDirectories(serverOrg?.members || directoryMembers, fbUsers, cloudRegistry);
+      let finalMembers = merged.members;
+      let finalStats = merged.stats;
+      let updatedAt = serverOrg?.updatedAt || new Date().toISOString();
+
+      if (getAuthToken() && finalMembers.length > 0) {
+        const synced = await syncMembersWithBackend(finalMembers).catch(() => null);
+        if (synced) {
+          const reconciled = mergeMemberDirectories(synced.members || [], fbUsers, cloudRegistry);
+          finalMembers = reconciled.members;
+          finalStats = reconciled.stats;
+          updatedAt = synced.updatedAt || updatedAt;
+        }
+      }
+
+      if (cloudAdmin && finalMembers.length > 0) {
+        await syncMembersToFirestoreRegistry(finalMembers).catch(() => {});
+      }
+
+      setDirectoryMembers(finalMembers);
+      setDirectoryStats(finalStats);
+      setDirectoryUpdatedAt(updatedAt);
       setMemberNotice({
         type: 'success',
-        message: `ሁሉም ${result.members.length} አባላት (ዓለማዊ ስም፣ መንፈሳዊ ስም እና ስልክ ቁጥር) በራስ-ሰር ተደራጅተው በዳሽቦርዱ ዳታቤዝ በስተጀርባ ተቀምጠዋል!`,
+        message: `ሁሉም ${finalMembers.length} አባላት (ዓለማዊ ስም፣ የክርስትና ስም እና ስልክ ቁጥር) በሰርቨርና በFirestore ላይ በቋሚነት ተቀምጠዋል!`,
       });
     } catch (err: any) {
       setMemberNotice({
@@ -387,6 +488,79 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
       });
     } finally {
       setIsOrganizingMembers(false);
+    }
+  };
+
+  const startEditMember = (member: MemberDirectoryRecord) => {
+    setEditingMember(member);
+    setEditForm({
+      secularName: member.secularName || '',
+      spiritualName: member.spiritualName || '',
+      phone: member.phone || '',
+      role: member.role || 'child',
+      confessionStage: member.confessionStage || 'ጀማሪ',
+    });
+    setMemberNotice(null);
+  };
+
+  const handleSaveEditedMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMember) return;
+    setIsSavingMember(true);
+    setMemberNotice(null);
+    try {
+      const updatedRec: MemberDirectoryRecord = {
+        ...editingMember,
+        secularName: editForm.secularName.trim(),
+        spiritualName: editForm.spiritualName.trim(),
+        phone: editForm.phone.trim(),
+        role: editForm.role,
+        confessionStage: editForm.confessionStage,
+        lastUpdatedAt: new Date().toISOString(),
+      };
+
+      const tasks: Promise<any>[] = [];
+      if (getAuthToken()) {
+        tasks.push(
+          updateMemberDirectoryRecord(editingMember.id, {
+            secularName: updatedRec.secularName,
+            spiritualName: updatedRec.spiritualName,
+            phone: updatedRec.phone,
+            role: updatedRec.role,
+            confessionStage: updatedRec.confessionStage,
+          }).catch(async (err: any) => {
+            if (err?.status === 404) {
+              return syncMembersWithBackend([updatedRec]);
+            }
+            throw err;
+          })
+        );
+      }
+
+      const cloudAdmin = await hasFirestoreAdminAccess(auth.currentUser).catch(() => false);
+      if (cloudAdmin) {
+        tasks.push(updateMemberRecordInFirestore(updatedRec));
+      }
+
+      await Promise.all(tasks);
+
+      const nextList = directoryMembers.map((m) => (m.id === updatedRec.id ? updatedRec : m));
+      const recalculated = mergeMemberDirectories(nextList, [], []);
+      setDirectoryMembers(recalculated.members);
+      setDirectoryStats(recalculated.stats);
+      setDirectoryUpdatedAt(new Date().toISOString());
+      setEditingMember(null);
+      setMemberNotice({
+        type: 'success',
+        message: `የ${updatedRec.secularName || updatedRec.spiritualName} መረጃ (ዓለማዊ ስም፣ የክርስትና ስም እና ስልክ ቁጥር) በቋሚነት ተሻሽሏል።`,
+      });
+    } catch (err: any) {
+      setMemberNotice({
+        type: 'error',
+        message: err?.message || 'የአባሉን መረጃ ማስተካከል አልተቻለም።',
+      });
+    } finally {
+      setIsSavingMember(false);
     }
   };
 
@@ -717,13 +891,13 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                   </div>
                   <div>
                     <p className="font-bold text-amber-200 text-sm">{profileForm.baptismalName || 'የክርስትና ስም አልተመረጠም'}</p>
-                    <p className="text-stone-400">{profileForm.fullName} · {profileForm.phone}</p>
+                    <p className="text-stone-400">{profileForm.fullName} · {profileForm.phone || 'ስልክ አልተሞላም'}</p>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-stone-300 font-semibold mb-1">መጠሪያ ሙሉ ስም</label>
+                    <label className="block text-stone-300 font-semibold mb-1">ዓለማዊ ስም (መጠሪያ ሙሉ ስም)</label>
                     <input
                       type="text"
                       value={profileForm.fullName}
@@ -733,7 +907,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም (Baptismal Name)</label>
+                    <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም (መንፈሳዊ ስም)</label>
                     <input
                       type="text"
                       value={profileForm.baptismalName}
@@ -787,19 +961,122 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                 </div>
 
               </form>
+
+              {/* PRIEST / ADMIN REGISTERED USERS VIEW INSIDE PROFILE TAB */}
+              {isPriestOrAdmin && (
+                <div className="p-5 rounded-2xl bg-stone-900/70 border border-amber-700/40 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-amber-200">
+                        በቀሲስ / በአስተዳዳሪ ፕሮፋይል ውስጥ ያለ የአባላት ቋሚ መዝገብ ({directoryMembers.length})
+                      </h4>
+                      <p className="text-[11px] text-emerald-300/90 mt-0.5">
+                        የሁሉም የተመዘገቡ ተጠቃሚዎች ስልክ ቁጥር፣ ዓለማዊ ስም እና የክርስትና ስም በራሱ በቋሚነት ተቀምጧል
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('children')}
+                        className="px-3 py-1.5 rounded-lg bg-amber-800 hover:bg-amber-700 text-amber-100 font-bold transition"
+                      >
+                        ሙሉ መዝገብ ክፈት
+                      </button>
+                      <button
+                        type="button"
+                        disabled={directoryMembers.length === 0}
+                        onClick={handleExportMembersCsv}
+                        className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-stone-950 hover:bg-stone-800 border border-emerald-700/60 text-emerald-300 font-semibold transition disabled:opacity-40"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>CSV</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={memberSearch}
+                      onChange={(e) => setMemberSearch(e.target.value)}
+                      placeholder="በዓለማዊ ስም፣ በክርስትና ስም ወይም በስልክ ቁጥር ይፈልጉ..."
+                      className="w-full bg-stone-950 border border-stone-700 rounded-xl pl-8 pr-3 py-2 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  {filteredDirectoryMembers.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-stone-800 bg-stone-950/60 text-center text-stone-400">
+                      እስካሁን የተመዘገበ አባል የለም።
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-stone-800 bg-stone-950/70 overflow-hidden max-h-80 overflow-y-auto">
+                      <div className="hidden sm:grid sm:grid-cols-12 gap-2 px-3.5 py-2 bg-stone-950 border-b border-stone-800 text-[11px] font-bold text-amber-300 sticky top-0">
+                        <div className="col-span-1">#</div>
+                        <div className="col-span-4">ዓለማዊ ስም</div>
+                        <div className="col-span-3">የክርስትና ስም</div>
+                        <div className="col-span-4">ስልክ ቁጥር</div>
+                      </div>
+                      <div className="divide-y divide-stone-800">
+                        {filteredDirectoryMembers.map((member, index) => (
+                          <div
+                            key={member.id}
+                            className="p-3 grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:items-center hover:bg-stone-900/70"
+                          >
+                            <div className="hidden sm:block sm:col-span-1 text-stone-500 font-mono">{index + 1}</div>
+                            <div className="sm:col-span-4 font-semibold text-stone-100 truncate">
+                              {member.secularName || '—'}
+                            </div>
+                            <div className="sm:col-span-3 text-amber-200 truncate">
+                              {member.spiritualName || <span className="text-stone-500">አልተሞላም</span>}
+                            </div>
+                            <div className="sm:col-span-4 flex items-center gap-1.5 tabular-nums">
+                              {member.phone ? (
+                                <>
+                                  <a
+                                    href={`tel:${member.phone}`}
+                                    className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200 font-mono"
+                                  >
+                                    <Phone className="w-3 h-3 shrink-0" />
+                                    <span>{member.phone}</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyPhone(member.id, member.phone)}
+                                    className="p-1 rounded bg-stone-900 border border-stone-700 text-stone-400 hover:text-amber-300"
+                                    title="ስልክ ቁጥሩን ቅዳ"
+                                  >
+                                    {copiedPhoneId === member.id ? (
+                                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-stone-500">ስልክ የለም</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {/* TAB 1: Organized Master Member Directory (ዓለማዊ ስም፣ መንፈሳዊ ስም እና ስልክ ቁጥር) */}
+          {/* TAB 1: Organized Master Member Directory (ዓለማዊ ስም፣ የክርስትና ስም እና ስልክ ቁጥር) */}
           {activeTab === 'children' && (
             <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h3 className="text-sm font-semibold text-amber-200">
-                    የሁሉም አባላት ሙሉ መዝገብ ({directoryMembers.length})
+                    የሁሉም የተመዘገቡ አባላት ቋሚ መዝገብ ({directoryMembers.length})
                   </h3>
                   <p className="text-xs text-stone-400">
-                    የአባላት ዓለማዊ ስም፣ መንፈሳዊ (የክርስትና) ስም እና ስልክ ቁጥር በራስ-ሰር ተደራጅቶ በዳሽቦርዱ በስተጀርባ የሚቀመጥበት
+                    የሁሉም ተጠቃሚዎች ስልክ ቁጥር፣ ዓለማዊ ስም እና የክርስትና ስም በዳሽቦርዱ በስተጀርባ በራሱ በቋሚነት የሚቀመጥበት
                   </p>
                 </div>
                 {directoryUpdatedAt && (
@@ -813,13 +1090,20 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                 <div className="p-6 rounded-xl border border-amber-800/40 bg-stone-900/50 text-center text-xs text-stone-300 space-y-1.5">
                   <p className="font-semibold text-amber-200">ይህ ዝርዝር ለቀሲስ / አስተዳዳሪ ብቻ የተጠበቀ ነው</p>
                   <p className="text-stone-400">
-                    የሁሉንም አባላት ዓለማዊ ስም፣ መንፈሳዊ ስም እና ስልክ ቁጥር ለማየት እና ለማደራጀት በቀሲስ አካውንት ይግቡ።
+                    የሁሉንም አባላት ዓለማዊ ስም፣ የክርስትና ስም እና ስልክ ቁጥር ለማየት እና ለማደራጀት በቀሲስ ወይም በአስተዳዳሪ አካውንት ይግቡ።
                   </p>
                 </div>
               ) : (
                 <>
-                  {/* One-Click Auto-Organize & Save Bar + Stats */}
+                  {/* Automatic Cloud + Server Status Banner & Controls */}
                   <div className="p-4 rounded-2xl bg-gradient-to-br from-amber-950/40 via-stone-900/80 to-stone-950 border border-amber-700/40 space-y-3">
+                    <div className="p-2.5 rounded-xl bg-emerald-950/50 border border-emerald-700/50 text-xs text-emerald-200 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>
+                        ሲስተሙ የሁሉንም ተጠቃሚዎች ስልክ ቁጥር፣ ዓለማዊ ስም እና የክርስትና ስም በቋሚነት በሰርቨርና በFirestore ላይ በራሱ ሴፍ እያደረገ ነው።
+                      </span>
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <button
                         type="button"
@@ -830,8 +1114,8 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                         <RefreshCw className={`w-4 h-4 ${isOrganizingMembers ? 'animate-spin' : ''}`} />
                         <span>
                           {isOrganizingMembers
-                            ? 'መረጃውን በማደራጀትና በማስቀመጥ ላይ...'
-                            : 'ሁሉንም አባላት በራስ-ሰር አደራጅና አስቀምጥ (One-Click Save)'}
+                            ? 'በማዋሀድና በማስቀመጥ ላይ...'
+                            : 'አሁን አድስና አዋህድ (Sync Cloud & Server)'}
                         </span>
                       </button>
 
@@ -847,7 +1131,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                     </div>
 
                     {directoryStats && (
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-[11px]">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-[11px] tabular-nums">
                         <div className="p-2 rounded-lg bg-stone-950/80 border border-stone-800">
                           <span className="text-stone-400 block">ጠቅላላ አባላት</span>
                           <span className="text-sm font-bold text-amber-300 font-mono">{directoryStats.totalMembers}</span>
@@ -887,6 +1171,72 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                     )}
                   </div>
 
+                  {/* Inline Member Edit Modal/Form */}
+                  {editingMember && (
+                    <form
+                      onSubmit={handleSaveEditedMember}
+                      className="p-4 rounded-2xl bg-stone-900 border border-amber-500/60 space-y-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-amber-200">የአባል መረጃ ማስተካከያ (Edit Member)</span>
+                        <button
+                          type="button"
+                          onClick={() => setEditingMember(null)}
+                          className="text-stone-400 hover:text-stone-200"
+                        >
+                          ዝጋ
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-stone-300 font-semibold mb-1">ዓለማዊ ስም</label>
+                          <input
+                            type="text"
+                            required
+                            value={editForm.secularName}
+                            onChange={(e) => setEditForm({ ...editForm, secularName: e.target.value })}
+                            className="w-full bg-stone-950 border border-stone-700 rounded-lg px-2.5 py-1.5 text-stone-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም</label>
+                          <input
+                            type="text"
+                            required
+                            value={editForm.spiritualName}
+                            onChange={(e) => setEditForm({ ...editForm, spiritualName: e.target.value })}
+                            className="w-full bg-stone-950 border border-stone-700 rounded-lg px-2.5 py-1.5 text-stone-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-stone-300 font-semibold mb-1">ስልክ ቁጥር</label>
+                          <input
+                            type="tel"
+                            value={editForm.phone}
+                            onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })}
+                            className="w-full bg-stone-950 border border-stone-700 rounded-lg px-2.5 py-1.5 text-stone-100"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingMember(null)}
+                          className="px-3 py-1.5 rounded-lg bg-stone-800 text-stone-300"
+                        >
+                          ሰርዝ
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isSavingMember}
+                          className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-stone-950 font-bold disabled:opacity-50"
+                        >
+                          {isSavingMember ? 'በማስቀመጥ ላይ...' : 'በቋሚነት አስቀምጥ'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
                   {/* Search Filter */}
                   <div className="relative">
                     <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -894,7 +1244,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                       type="text"
                       value={memberSearch}
                       onChange={(e) => setMemberSearch(e.target.value)}
-                      placeholder="በዓለማዊ ስም፣ በመንፈሳዊ ስም ወይም በስልክ ቁጥር ይፈልጉ..."
+                      placeholder="በዓለማዊ ስም፣ በክርስትና ስም ወይም በስልክ ቁጥር ይፈልጉ..."
                       className="w-full bg-stone-900 border border-stone-700 rounded-xl pl-9 pr-3 py-2 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
                     />
                   </div>
@@ -911,9 +1261,9 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                       <div className="hidden sm:grid sm:grid-cols-12 gap-2 px-3.5 py-2.5 bg-stone-950/90 border-b border-stone-800 text-[11px] font-bold text-amber-300">
                         <div className="col-span-1">#</div>
                         <div className="col-span-3">ዓለማዊ ስም</div>
-                        <div className="col-span-3">መንፈሳዊ (ክርስትና) ስም</div>
+                        <div className="col-span-3">የክርስትና (መንፈሳዊ) ስም</div>
                         <div className="col-span-3">ስልክ ቁጥር</div>
-                        <div className="col-span-2 text-right">ደረጃ / ምንጭ</div>
+                        <div className="col-span-2 text-right">ደረጃ / አስተካክል</div>
                       </div>
 
                       <div className="divide-y divide-stone-800">
@@ -922,7 +1272,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                             key={member.id}
                             className="p-3.5 grid grid-cols-1 sm:grid-cols-12 gap-2 sm:items-center text-xs hover:bg-stone-900/80 transition"
                           >
-                            <div className="hidden sm:block sm:col-span-1 text-stone-500 font-mono">
+                            <div className="hidden sm:block sm:col-span-1 text-stone-500 font-mono tabular-nums">
                               {index + 1}
                             </div>
 
@@ -935,7 +1285,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                                   {member.secularName || '—'}
                                 </p>
                                 <p className="sm:hidden text-[11px] text-amber-300/90 truncate">
-                                  መንፈሳዊ ስም፡ {member.spiritualName || 'አልተሞላም'}
+                                  የክርስትና ስም፡ {member.spiritualName || 'አልተሞላም'}
                                 </p>
                               </div>
                             </div>
@@ -944,7 +1294,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                               {member.spiritualName || <span className="text-stone-500">አልተሞላም</span>}
                             </div>
 
-                            <div className="sm:col-span-3 flex items-center gap-1.5">
+                            <div className="sm:col-span-3 flex items-center gap-1.5 tabular-nums">
                               {member.phone ? (
                                 <>
                                   <a
@@ -972,7 +1322,7 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                               )}
                             </div>
 
-                            <div className="sm:col-span-2 flex flex-wrap sm:justify-end gap-1">
+                            <div className="sm:col-span-2 flex flex-wrap items-center sm:justify-end gap-1">
                               <span className="px-2 py-0.5 rounded bg-stone-950 border border-stone-700 text-amber-300 font-medium text-[10px]">
                                 {member.role === 'priest'
                                   ? 'ቀሲስ'
@@ -982,6 +1332,14 @@ export const SuperDashboardDrawer: React.FC<SuperDashboardDrawerProps> = ({
                                   ? 'አስተዳዳሪ'
                                   : member.confessionStage || 'የንስሐ ልጅ'}
                               </span>
+                              <button
+                                type="button"
+                                onClick={() => startEditMember(member)}
+                                className="p-1 rounded bg-stone-950 border border-stone-700 text-stone-300 hover:text-amber-300 hover:border-amber-600/60 transition"
+                                title="መረጃውን አስተካክል"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
                               {member.sources.map((src) => (
                                 <span
                                   key={src}

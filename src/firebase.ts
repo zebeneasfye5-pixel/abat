@@ -32,6 +32,7 @@ import {
   AbatRoomRecord,
   AbatAnnouncementRecord,
   AbatMessageRecord,
+  MemberDirectoryRecord,
 } from './types';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'zebeneasfye5@gmail.com';
@@ -39,6 +40,7 @@ export const BOOTSTRAPPED_ADMIN_EMAIL = 'zebeneasfye5@gmail.com';
 export const ABAT_COLLECTIONS = {
   admins: 'abat_admins',
   users: 'abat_users',
+  memberRegistry: 'abat_member_registry',
   rooms: 'abat_rooms',
   schedules: 'abat_schedules',
   announcements: 'abat_announcements',
@@ -307,15 +309,169 @@ export async function updateAbatUserProfile(
   } as UserProfile;
 }
 
+export async function hasFirestoreAdminAccess(fbUser: FirebaseUser | null | undefined): Promise<boolean> {
+  if (!fbUser || !fbUser.emailVerified) return false;
+  if (isFirebaseBootstrappedAdmin(fbUser)) return true;
+  try {
+    const adminDoc = await getDoc(doc(db, ABAT_COLLECTIONS.admins, sanitizeFirestoreId(fbUser.uid, 'user')));
+    return adminDoc.exists();
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchAllAbatUsersForAdmin(): Promise<UserProfile[]> {
   const fbUser = auth.currentUser;
-  if (!isFirebaseBootstrappedAdmin(fbUser)) return [];
+  if (!(await hasFirestoreAdminAccess(fbUser))) return [];
 
   try {
     const snap = await getDocs(query(collection(db, ABAT_COLLECTIONS.users), limit(250)));
     return snap.docs.map((d) => mapDocToUserProfile(d.id, d.data()));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, ABAT_COLLECTIONS.users);
+  }
+}
+
+function mapDocToRegistryMember(id: string, data: Record<string, any>): MemberDirectoryRecord {
+  return {
+    id: String(data.memberId || id),
+    secularName: String(data.secularName || ''),
+    spiritualName: String(data.spiritualName || ''),
+    phone: String(data.phone || ''),
+    email: String(data.email || ''),
+    role: data.role === 'admin' || data.role === 'priest' || data.role === 'deacon' ? data.role : 'child',
+    confessorPriest: String(data.confessorPriest || 'ቀሲስ ሄኖክ'),
+    confessionStage: String(data.confessionStage || 'ጀማሪ'),
+    sources: Array.isArray(data.sources) ? data.sources.filter((s: unknown) => typeof s === 'string').slice(0, 10) : [],
+    confessionCount: Number(data.confessionCount || 0),
+    walletTotalGiven: Number(data.walletTotalGiven || 0),
+    lastUpdatedAt: String(data.registeredAtLabel || new Date().toISOString()),
+  };
+}
+
+export async function fetchMemberRegistryFromFirestore(): Promise<MemberDirectoryRecord[]> {
+  const fbUser = auth.currentUser;
+  if (!(await hasFirestoreAdminAccess(fbUser))) return [];
+
+  try {
+    const snap = await getDocs(query(collection(db, ABAT_COLLECTIONS.memberRegistry), limit(500)));
+    return snap.docs.map((d) => mapDocToRegistryMember(d.id, d.data()));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, ABAT_COLLECTIONS.memberRegistry);
+  }
+}
+
+function sanitizeRegistryDocPayload(member: MemberDirectoryRecord, adminUid: string) {
+  const props = blueprint.entities.AbatMemberRegistry.properties;
+  const memberId = sanitizeFirestoreId(member.id || member.phone || member.email || 'mem', 'mem');
+  const sources = (member.sources || [])
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .map((s) => s.trim().slice(0, 64))
+    .slice(0, 10);
+
+  return {
+    memberId,
+    secularName: clampString(member.secularName, props.secularName.maxLength),
+    spiritualName: clampString(member.spiritualName, props.spiritualName.maxLength),
+    phone: clampString(member.phone, props.phone.maxLength),
+    email: clampString(member.email, props.email.maxLength),
+    role: member.role === 'admin' || member.role === 'priest' || member.role === 'deacon' ? member.role : 'child',
+    confessorPriest: clampString(member.confessorPriest || 'ቀሲስ ሄኖክ', props.confessorPriest.maxLength, 'ቀሲስ ሄኖክ'),
+    confessionStage: clampString(member.confessionStage || 'ጀማሪ', props.confessionStage.maxLength, 'ጀማሪ'),
+    sources: sources.length > 0 ? sources : ['የተመዘገበ አካውንት'],
+    confessionCount: Math.max(0, Math.min(100000, Math.round(Number(member.confessionCount || 0)))),
+    walletTotalGiven: Math.max(0, Math.min(1000000000, Number(member.walletTotalGiven || 0))),
+    registeredAtLabel: clampString(member.lastUpdatedAt || new Date().toISOString(), props.registeredAtLabel.maxLength),
+    updatedByUid: sanitizeFirestoreId(adminUid, 'admin'),
+  };
+}
+
+export async function syncMembersToFirestoreRegistry(members: MemberDirectoryRecord[]): Promise<number> {
+  const fbUser = auth.currentUser;
+  if (!(await hasFirestoreAdminAccess(fbUser)) || !fbUser) return 0;
+
+  let existingMap = new Map<string, Record<string, any>>();
+  try {
+    const snap = await getDocs(query(collection(db, ABAT_COLLECTIONS.memberRegistry), limit(500)));
+    snap.docs.forEach((d) => existingMap.set(d.id, d.data()));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, ABAT_COLLECTIONS.memberRegistry);
+  }
+
+  let savedCount = 0;
+  for (const member of members.slice(0, 400)) {
+    const clean = sanitizeRegistryDocPayload(member, fbUser.uid);
+    const prev = existingMap.get(clean.memberId);
+    const path = `${ABAT_COLLECTIONS.memberRegistry}/${clean.memberId}`;
+    const ref = doc(db, ABAT_COLLECTIONS.memberRegistry, clean.memberId);
+
+    if (!prev) {
+      try {
+        await setDoc(ref, {
+          ...clean,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        savedCount += 1;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
+    } else {
+      const hasChanges =
+        String(prev.secularName || '') !== clean.secularName ||
+        String(prev.spiritualName || '') !== clean.spiritualName ||
+        String(prev.phone || '') !== clean.phone ||
+        String(prev.email || '') !== clean.email ||
+        String(prev.role || '') !== clean.role ||
+        String(prev.confessorPriest || '') !== clean.confessorPriest ||
+        String(prev.confessionStage || '') !== clean.confessionStage ||
+        Number(prev.confessionCount || 0) !== clean.confessionCount ||
+        Number(prev.walletTotalGiven || 0) !== clean.walletTotalGiven ||
+        JSON.stringify(prev.sources || []) !== JSON.stringify(clean.sources);
+
+      if (hasChanges) {
+        try {
+          const { memberId: _omitId, ...updatable } = clean;
+          await updateDoc(ref, {
+            ...updatable,
+            updatedAt: serverTimestamp(),
+          });
+          savedCount += 1;
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      }
+    }
+  }
+
+  return savedCount;
+}
+
+export async function updateMemberRecordInFirestore(member: MemberDirectoryRecord): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!(await hasFirestoreAdminAccess(fbUser)) || !fbUser) return;
+
+  const clean = sanitizeRegistryDocPayload(member, fbUser.uid);
+  const path = `${ABAT_COLLECTIONS.memberRegistry}/${clean.memberId}`;
+  const ref = doc(db, ABAT_COLLECTIONS.memberRegistry, clean.memberId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        ...clean,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const { memberId: _omitId, ...updatable } = clean;
+      await updateDoc(ref, {
+        ...updatable,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 

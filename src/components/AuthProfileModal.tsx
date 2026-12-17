@@ -1,6 +1,22 @@
-import React, { useState, useEffect } from 'react';
-import { X, LogIn, LogOut, Flame, Shield, AlertCircle, CheckCircle2, Smartphone, ArrowLeft, RefreshCw } from 'lucide-react';
-import { UserProfile, UserRole } from '../types';
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  X,
+  LogIn,
+  LogOut,
+  Flame,
+  Shield,
+  AlertCircle,
+  CheckCircle2,
+  Smartphone,
+  ArrowLeft,
+  RefreshCw,
+  Users,
+  Search,
+  Phone,
+  Copy,
+  ExternalLink,
+} from 'lucide-react';
+import { MemberDirectoryRecord, UserProfile, UserRole } from '../types';
 import {
   registerUser,
   loginUser,
@@ -9,14 +25,26 @@ import {
   getAuthToken,
   sendRegistrationOtp,
   verifyRegistrationOtp,
+  syncFirebaseSession,
+  fetchMembersDirectory,
+  mergeMemberDirectories,
 } from '../services/api';
-import { auth, signInWithGooglePopup, signOutFirebase, updateAbatUserProfile } from '../firebase';
+import {
+  auth,
+  signInWithGooglePopup,
+  signOutFirebase,
+  updateAbatUserProfile,
+  isFirebaseBootstrappedAdmin,
+  fetchAllAbatUsersForAdmin,
+  fetchMemberRegistryFromFirestore,
+} from '../firebase';
 
 interface AuthProfileModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: UserProfile;
   onUpdateUser: (updatedUser: UserProfile) => void;
+  onOpenMembersRegistry?: () => void;
 }
 
 export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
@@ -24,6 +52,7 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
   onClose,
   currentUser,
   onUpdateUser,
+  onOpenMembersRegistry,
 }) => {
   const [mode, setMode] = useState<'profile' | 'signin' | 'signup'>(
     currentUser.isAuthenticated ? 'profile' : 'signin'
@@ -31,6 +60,7 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [profileIncompletePrompt, setProfileIncompletePrompt] = useState(false);
 
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -40,6 +70,12 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
   const [otpCode, setOtpCode] = useState('');
   const [devOtpNotice, setDevOtpNotice] = useState('');
   const [resendCountdown, setResendCountdown] = useState(0);
+
+  // Priest / Admin inline registered member list
+  const [registryMembers, setRegistryMembers] = useState<MemberDirectoryRecord[]>([]);
+  const [registryLoading, setRegistryLoading] = useState(false);
+  const [registrySearch, setRegistrySearch] = useState('');
+  const [copiedPhoneId, setCopiedPhoneId] = useState<string | null>(null);
 
   const [formData, setFormData] = useState({
     fullName: currentUser.fullName || '',
@@ -53,6 +89,26 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
     priestCode: '',
   });
 
+  const isPriestOrAdmin =
+    (currentUser.isAuthenticated && (currentUser.role === 'priest' || currentUser.role === 'admin')) ||
+    isFirebaseBootstrappedAdmin(auth.currentUser);
+
+  const loadInlineRegistry = useCallback(async () => {
+    if (!isPriestOrAdmin) return;
+    setRegistryLoading(true);
+    try {
+      const [serverPayload, fbUsers, cloudRegistry] = await Promise.all([
+        fetchMembersDirectory().catch(() => null),
+        fetchAllAbatUsersForAdmin().catch(() => [] as UserProfile[]),
+        fetchMemberRegistryFromFirestore().catch(() => [] as MemberDirectoryRecord[]),
+      ]);
+      const { members } = mergeMemberDirectories(serverPayload?.members || [], fbUsers, cloudRegistry);
+      setRegistryMembers(members);
+    } finally {
+      setRegistryLoading(false);
+    }
+  }, [isPriestOrAdmin]);
+
   useEffect(() => {
     if (resendCountdown <= 0) return;
     const timer = window.setTimeout(() => {
@@ -65,10 +121,12 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
     if (isOpen) {
       setErrorMsg('');
       setSuccessMsg('');
+      setProfileIncompletePrompt(false);
       setSignupStep(1);
       setOtpCode('');
       setDevOtpNotice('');
       setResendCountdown(0);
+      setRegistrySearch('');
       const params = new URLSearchParams(window.location.search);
       const inviteName = params.get('inviteName')?.trim() || '';
       const invitePhone = params.get('invitePhone')?.trim() || '';
@@ -96,9 +154,12 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
           confessionStage: currentUser.confessionStage || 'ጀማሪ',
           role: currentUser.role || 'child',
         }));
+        if (isPriestOrAdmin) {
+          loadInlineRegistry();
+        }
       }
     }
-  }, [isOpen, currentUser]);
+  }, [isOpen, currentUser, isPriestOrAdmin, loadInlineRegistry]);
 
   if (!isOpen) return null;
 
@@ -123,7 +184,7 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
     setErrorMsg('');
     setSuccessMsg('');
     if (!formData.fullName.trim() || !formData.baptismalName.trim() || !formData.phone.trim() || formData.password.length < 4) {
-      setErrorMsg('እባክዎ ሙሉ ስም፣ የክርስትና ስም፣ ስልክ ቁጥር እና ቢያንስ 4 ፊደል/ቁጥር የይለፍ ቃል ያስገቡ።');
+      setErrorMsg('እባክዎ ዓለማዊ ስም፣ የክርስትና ስም፣ ስልክ ቁጥር እና ቢያንስ 4 ፊደል/ቁጥር የይለፍ ቃል ያስገቡ።');
       return;
     }
     setLoading(true);
@@ -181,12 +242,66 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
   const handleGoogleSignIn = async () => {
     setErrorMsg('');
     setSuccessMsg('');
+    setProfileIncompletePrompt(false);
     setLoading(true);
     try {
       const profile = await signInWithGooglePopup();
-      onUpdateUser(profile);
-      setMode('profile');
-      onClose();
+      let resolvedUser: UserProfile = profile;
+      if (auth.currentUser) {
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          const synced = await syncFirebaseSession(idToken, profile);
+          if (synced?.user) {
+            const su = synced.user;
+            resolvedUser = {
+              ...profile,
+              ...su,
+              fullName:
+                (profile.fullName && profile.fullName !== 'የንስሐ ልጅ' ? profile.fullName : '') ||
+                su.fullName ||
+                profile.fullName,
+              baptismalName:
+                (profile.baptismalName && profile.baptismalName !== profile.fullName ? profile.baptismalName : '') ||
+                (su.baptismalName && su.baptismalName !== su.fullName ? su.baptismalName : '') ||
+                profile.baptismalName ||
+                su.baptismalName,
+              phone: profile.phone?.trim() || su.phone?.trim() || '',
+              role:
+                profile.role === 'admin' || su.role === 'admin'
+                  ? 'admin'
+                  : profile.role === 'priest' || su.role === 'priest'
+                  ? 'priest'
+                  : profile.role || su.role,
+              isAuthenticated: true,
+            };
+          }
+        } catch {}
+      }
+
+      onUpdateUser(resolvedUser);
+      setFormData((prev) => ({
+        ...prev,
+        fullName: resolvedUser.fullName || '',
+        baptismalName: resolvedUser.baptismalName || '',
+        phone: resolvedUser.phone || '',
+        email: resolvedUser.email || '',
+        confessorPriest: resolvedUser.confessorPriest || 'ቀሲስ ሄኖክ',
+        confessionStage: resolvedUser.confessionStage || 'ጀማሪ',
+        role: resolvedUser.role || 'child',
+      }));
+
+      const needsDetails =
+        !resolvedUser.phone?.trim() ||
+        !resolvedUser.baptismalName?.trim() ||
+        resolvedUser.baptismalName.trim() === resolvedUser.fullName.trim();
+
+      if (needsDetails) {
+        setMode('profile');
+        setProfileIncompletePrompt(true);
+      } else {
+        setMode('profile');
+        onClose();
+      }
     } catch (err: any) {
       if (err?.code === 'auth/popup-closed-by-user') {
         setErrorMsg('የGoogle መግቢያ መስኮቱ ተዘግቷል። እባክዎ ደግመው ይሞክሩ።');
@@ -214,6 +329,7 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
     });
     setLoginIdentifier('');
     setLoginPassword('');
+    setProfileIncompletePrompt(false);
     setMode('signin');
   };
 
@@ -221,44 +337,82 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
     e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
+    if (!formData.fullName.trim() || !formData.baptismalName.trim() || !formData.phone.trim()) {
+      setErrorMsg('እባክዎ ዓለማዊ ስም፣ የክርስትና ስም እና ስልክ ቁጥር በሙሉ ያስገቡ።');
+      return;
+    }
     setLoading(true);
     try {
       let updated: UserProfile | null = null;
       if (auth.currentUser) {
         updated = await updateAbatUserProfile(auth.currentUser, {
-          fullName: formData.fullName,
-          baptismalName: formData.baptismalName,
-          phone: formData.phone,
+          fullName: formData.fullName.trim(),
+          baptismalName: formData.baptismalName.trim(),
+          phone: formData.phone.trim(),
           confessorPriest: formData.confessorPriest,
           confessionStage: formData.confessionStage as any,
         });
       }
       if (getAuthToken()) {
         const apiUpdated = await updateUserProfile({
-          fullName: formData.fullName,
-          baptismalName: formData.baptismalName,
-          phone: formData.phone,
+          fullName: formData.fullName.trim(),
+          baptismalName: formData.baptismalName.trim(),
+          phone: formData.phone.trim(),
           email: formData.email,
           confessorPriest: formData.confessorPriest,
           confessionStage: formData.confessionStage as any,
         });
         if (!updated) updated = apiUpdated;
+      } else if (auth.currentUser) {
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          const synced = await syncFirebaseSession(idToken, {
+            fullName: formData.fullName.trim(),
+            baptismalName: formData.baptismalName.trim(),
+            phone: formData.phone.trim(),
+            confessorPriest: formData.confessorPriest,
+            confessionStage: formData.confessionStage as any,
+          });
+          if (!updated && synced?.user) updated = synced.user;
+        } catch {}
       }
       if (!updated) {
         throw new Error('መረጃውን ለማደስ መግባት ያስፈልጋል።');
       }
       onUpdateUser(updated);
-      setSuccessMsg('መረጃዎ በሰርቨሩ ላይ በትክክል ተቀምጧል!');
-      setTimeout(() => {
-        setSuccessMsg('');
-        onClose();
-      }, 1200);
+      setProfileIncompletePrompt(false);
+      setSuccessMsg('ዓለማዊ ስም፣ የክርስትና ስም እና ስልክ ቁጥርዎ በቋሚነት ተቀምጧል!');
+      if (isPriestOrAdmin) {
+        loadInlineRegistry();
+      } else {
+        setTimeout(() => {
+          setSuccessMsg('');
+          onClose();
+        }, 1200);
+      }
     } catch (err: any) {
       setErrorMsg(err.message || 'መረጃውን ማደስ አልተቻለም።');
     } finally {
       setLoading(false);
     }
   };
+
+  const handleCopyPhone = (id: string, phone: string) => {
+    if (!phone) return;
+    navigator.clipboard?.writeText(phone).catch(() => {});
+    setCopiedPhoneId(id);
+    setTimeout(() => setCopiedPhoneId(null), 1500);
+  };
+
+  const filteredRegistry = registryMembers.filter((m) => {
+    const q = registrySearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      m.secularName.toLowerCase().includes(q) ||
+      m.spiritualName.toLowerCase().includes(q) ||
+      m.phone.toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div
@@ -267,7 +421,11 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
       }}
       className="fixed inset-0 z-50 overflow-y-auto bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-lg rounded-3xl bg-stone-950 border-2 border-amber-700/50 shadow-2xl p-6 sm:p-8 space-y-5 animate-scale-up relative">
+      <div
+        className={`w-full ${
+          mode === 'profile' && isPriestOrAdmin ? 'max-w-2xl' : 'max-w-lg'
+        } max-h-[92vh] overflow-y-auto rounded-3xl bg-stone-950 border-2 border-amber-700/50 shadow-2xl p-6 sm:p-8 space-y-5 animate-scale-up relative`}
+      >
         
         <button
           onClick={onClose}
@@ -283,7 +441,9 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
           <div className="min-w-0">
             <h2 className="text-lg sm:text-xl font-heading font-bold text-amber-100 leading-snug">
               {mode === 'profile'
-                ? 'የተጠቃሚ መንፈሳዊ ፕሮፋይል'
+                ? isPriestOrAdmin
+                  ? 'የቀሲስ / የአስተዳዳሪ ፕሮፋይል እና የተመዘገቡ አባላት'
+                  : 'የተጠቃሚ መንፈሳዊ ፕሮፋይል'
                 : mode === 'signin'
                 ? 'ወደ አካውንትዎ ይግቡ'
                 : 'አዲስ አካውንት ይፍጠሩ'}
@@ -306,102 +466,220 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
           </div>
         )}
 
+        {profileIncompletePrompt && mode === 'profile' && (
+          <div className="p-3.5 rounded-xl bg-amber-950/60 border border-amber-500/60 text-xs text-amber-100 leading-relaxed">
+            እንኳን በደህና መጡ! ምዝገባዎ በቋሚነት እንዲቀመጥ እባክዎ <strong>ዓለማዊ ስም</strong>፣ <strong>የክርስትና ስም</strong> እና <strong>ስልክ ቁጥር</strong> ከታች አስተካክለው «መረጃውን አድስ (Save)» ይጫኑ።
+          </div>
+        )}
+
         {/* PROFILE VIEW */}
         {mode === 'profile' && (
-          <form onSubmit={handleSaveProfile} className="space-y-4 text-xs">
-            <div className="p-3.5 rounded-xl bg-stone-900/60 border border-stone-800 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-full bg-amber-900/60 border border-amber-500/40 flex items-center justify-center text-amber-200 font-bold text-base">
-                  {(currentUser.baptismalName || currentUser.fullName || 'ተ').charAt(0)}
+          <div className="space-y-5">
+            <form onSubmit={handleSaveProfile} className="space-y-4 text-xs">
+              <div className="p-3.5 rounded-xl bg-stone-900/60 border border-stone-800 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 shrink-0 rounded-full bg-amber-900/60 border border-amber-500/40 flex items-center justify-center text-amber-200 font-bold text-base">
+                    {(currentUser.baptismalName || currentUser.fullName || 'ተ').charAt(0)}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-amber-200 truncate">{currentUser.baptismalName}</p>
+                    <p className="text-stone-400 truncate">
+                      {currentUser.fullName} · {currentUser.phone || 'ስልክ አልተሞላም'}
+                    </p>
+                  </div>
                 </div>
+                <span className="px-2.5 py-1 shrink-0 rounded-md bg-emerald-950 border border-emerald-700 text-emerald-300 font-medium">
+                  {currentUser.role === 'admin'
+                    ? 'አስተዳዳሪ (Admin)'
+                    : currentUser.role === 'priest'
+                    ? 'የንስሐ አባት'
+                    : currentUser.role === 'deacon'
+                    ? 'ዲያቆን'
+                    : 'የንስሐ ልጅ'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <p className="text-sm font-bold text-amber-200">{currentUser.baptismalName}</p>
-                  <p className="text-stone-400">
-                    {currentUser.fullName} · {currentUser.phone}
-                  </p>
+                  <label className="block text-stone-300 font-semibold mb-1">ዓለማዊ ስም (መጠሪያ ሙሉ ስም) *</label>
+                  <input
+                    type="text"
+                    required
+                    value={formData.fullName}
+                    onChange={(e) => setFormData({ ...formData, fullName: e.target.value })}
+                    className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም (መንፈሳዊ ስም) *</label>
+                  <input
+                    type="text"
+                    required
+                    value={formData.baptismalName}
+                    onChange={(e) => setFormData({ ...formData, baptismalName: e.target.value })}
+                    placeholder="ለምሳሌ፡ ወልደ ዮሐንስ"
+                    className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-stone-300 font-semibold mb-1">ስልክ ቁጥር *</label>
+                  <input
+                    type="tel"
+                    required
+                    value={formData.phone}
+                    onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                    placeholder="09... ወይም +2519..."
+                    className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-stone-300 font-semibold mb-1">የንስሐ አባት ስም</label>
+                  <input
+                    type="text"
+                    value={formData.confessorPriest}
+                    onChange={(e) => setFormData({ ...formData, confessorPriest: e.target.value })}
+                    className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
+                  />
                 </div>
               </div>
-              <span className="px-2.5 py-1 rounded-md bg-emerald-950 border border-emerald-700 text-emerald-300 font-medium">
-                {currentUser.role === 'priest' ? 'የንስሐ አባት' : 'የንስሐ ልጅ'}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-stone-300 font-semibold mb-1">መጠሪያ ሙሉ ስም</label>
-                <input
-                  type="text"
-                  required
-                  value={formData.fullName}
-                  onChange={(e) => setFormData({ ...formData, fullName: e.target.value })}
-                  className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
-                />
-              </div>
 
               <div>
-                <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም</label>
-                <input
-                  type="text"
-                  required
-                  value={formData.baptismalName}
-                  onChange={(e) => setFormData({ ...formData, baptismalName: e.target.value })}
+                <label className="block text-stone-300 font-semibold mb-1">የንስሐ ደረጃ</label>
+                <select
+                  value={formData.confessionStage}
+                  onChange={(e) => setFormData({ ...formData, confessionStage: e.target.value as any })}
                   className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
-                />
+                >
+                  <option value="ጀማሪ">ጀማሪ (በንስሐ መንገድ የጀመረ)</option>
+                  <option value="መካከለኛ">መካከለኛ (ዘወትር የሚናዘዝ)</option>
+                  <option value="የበረታ/የቆረበ">የበረታ / የቆረበ (ቅዱስ ቁርባን የሚቀበል)</option>
+                </select>
               </div>
 
-              <div>
-                <label className="block text-stone-300 font-semibold mb-1">ስልክ ቁጥር</label>
-                <input
-                  type="tel"
-                  required
-                  value={formData.phone}
-                  onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                  className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
-                />
+              <div className="flex gap-2.5 pt-2">
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="flex-1 py-2.5 rounded-xl bg-amber-900/80 hover:bg-amber-900 border border-amber-600/50 text-amber-200 font-bold transition disabled:opacity-50"
+                >
+                  {loading ? 'በማስቀመጥ ላይ...' : 'መረጃውን አድስ (Save)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-stone-900 hover:bg-red-950 border border-stone-700 hover:border-red-800 text-stone-300 hover:text-red-300 transition"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>ሳይን አውት</span>
+                </button>
               </div>
+            </form>
 
-              <div>
-                <label className="block text-stone-300 font-semibold mb-1">የንስሐ አባት ስም</label>
-                <input
-                  type="text"
-                  value={formData.confessorPriest}
-                  onChange={(e) => setFormData({ ...formData, confessorPriest: e.target.value })}
-                  className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
-                />
+            {/* PRIEST / ADMIN REGISTERED MEMBERS LIST DIRECTLY IN PROFILE */}
+            {isPriestOrAdmin && (
+              <div className="pt-4 border-t border-amber-800/40 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-amber-400 shrink-0" />
+                    <h3 className="font-bold text-amber-200">
+                      የተመዘገቡ አባላት ቋሚ መዝገብ ({registryMembers.length})
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={loadInlineRegistry}
+                      disabled={registryLoading}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-stone-300 transition disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${registryLoading ? 'animate-spin' : ''}`} />
+                      <span>አድስ</span>
+                    </button>
+                    {onOpenMembersRegistry && (
+                      <button
+                        type="button"
+                        onClick={onOpenMembersRegistry}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-900/70 hover:bg-amber-800 border border-amber-600/50 text-amber-100 font-semibold transition"
+                      >
+                        <span>ሙሉ ዳሽቦርድ ክፈት</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={registrySearch}
+                    onChange={(e) => setRegistrySearch(e.target.value)}
+                    placeholder="በስልክ ቁጥር፣ በዓለማዊ ስም ወይም በክርስትና ስም ይፈልጉ..."
+                    className="w-full bg-stone-900 border border-stone-700 rounded-xl pl-8 pr-3 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+
+                <div className="rounded-xl border border-stone-800 bg-stone-900/60 overflow-hidden max-h-60 overflow-y-auto">
+                  {registryLoading && registryMembers.length === 0 ? (
+                    <div className="p-4 text-center text-stone-400">በመጫን ላይ...</div>
+                  ) : filteredRegistry.length === 0 ? (
+                    <div className="p-4 text-center text-stone-400">እስካሁን የተመዘገበ አባል አልተገኘም።</div>
+                  ) : (
+                    <div className="divide-y divide-stone-800">
+                      <div className="hidden sm:grid sm:grid-cols-12 gap-2 px-3 py-2 bg-stone-950 text-[11px] font-bold text-amber-300 sticky top-0">
+                        <div className="col-span-4">ዓለማዊ ስም</div>
+                        <div className="col-span-4">የክርስትና ስም</div>
+                        <div className="col-span-4">ስልክ ቁጥር</div>
+                      </div>
+                      {filteredRegistry.map((m) => (
+                        <div
+                          key={m.id}
+                          className="px-3 py-2.5 grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:items-center hover:bg-stone-900/80"
+                        >
+                          <div className="sm:col-span-4 font-semibold text-stone-100 truncate">
+                            {m.secularName || '—'}
+                          </div>
+                          <div className="sm:col-span-4 text-amber-200 truncate">
+                            {m.spiritualName || <span className="text-stone-500">አልተሞላም</span>}
+                          </div>
+                          <div className="sm:col-span-4 flex items-center gap-1.5 tabular-nums">
+                            {m.phone ? (
+                              <>
+                                <a
+                                  href={`tel:${m.phone}`}
+                                  className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200 font-mono"
+                                >
+                                  <Phone className="w-3 h-3 shrink-0" />
+                                  <span>{m.phone}</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPhone(m.id, m.phone)}
+                                  className="p-1 rounded bg-stone-950 border border-stone-700 text-stone-400 hover:text-amber-300"
+                                  title="ስልክ ቁጥሩን ቅዳ"
+                                >
+                                  {copiedPhoneId === m.id ? (
+                                    <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-stone-500">ስልክ የለም</span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-
-            <div>
-              <label className="block text-stone-300 font-semibold mb-1">የንስሐ ደረጃ</label>
-              <select
-                value={formData.confessionStage}
-                onChange={(e) => setFormData({ ...formData, confessionStage: e.target.value as any })}
-                className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
-              >
-                <option value="ጀማሪ">ጀማሪ (በንስሐ መንገድ የጀመረ)</option>
-                <option value="መካከለኛ">መካከለኛ (ዘወትር የሚናዘዝ)</option>
-                <option value="የበረታ/የቆረበ">የበረታ / የቆረበ (ቅዱስ ቁርባን የሚቀበል)</option>
-              </select>
-            </div>
-
-            <div className="flex gap-2.5 pt-2">
-              <button
-                type="submit"
-                disabled={loading}
-                className="flex-1 py-2.5 rounded-xl bg-amber-900/80 hover:bg-amber-900 border border-amber-600/50 text-amber-200 font-bold transition disabled:opacity-50"
-              >
-                {loading ? 'በማስቀመጥ ላይ...' : 'መረጃውን አድስ (Save)'}
-              </button>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-stone-900 hover:bg-red-950 border border-stone-700 hover:border-red-800 text-stone-300 hover:text-red-300 transition"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>ሳይን አውት</span>
-              </button>
-            </div>
-          </form>
+            )}
+          </div>
         )}
 
         {/* SIGN IN VIEW */}
@@ -496,19 +774,19 @@ export const AuthProfileModal: React.FC<AuthProfileModalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-stone-300 font-semibold mb-1">መጠሪያ ሙሉ ስም *</label>
+                <label className="block text-stone-300 font-semibold mb-1">ዓለማዊ ስም (መጠሪያ ሙሉ ስም) *</label>
                 <input
                   type="text"
                   required
                   value={formData.fullName}
                   onChange={(e) => setFormData({ ...formData, fullName: e.target.value })}
-                  placeholder="ሙሉ ስም"
+                  placeholder="ዓለማዊ ሙሉ ስም"
                   className="w-full bg-stone-900 border border-stone-700 rounded-xl px-3 py-2 text-stone-100"
                 />
               </div>
 
               <div>
-                <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም *</label>
+                <label className="block text-stone-300 font-semibold mb-1">የክርስትና ስም (መንፈሳዊ ስም) *</label>
                 <input
                   type="text"
                   required

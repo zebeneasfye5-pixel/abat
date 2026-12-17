@@ -11,6 +11,7 @@ import {
   AbatAnnouncementRecord,
   AbatRoomRecord,
 } from './types';
+import type { DashboardTabId } from './components/SuperDashboardDrawer';
 import {
   fetchConfessions,
   fetchWalletData,
@@ -21,6 +22,7 @@ import {
   toggleWebsiteLike,
   recordWebsiteShare,
   prewarmMediaConnection,
+  syncFirebaseSession,
 } from './services/api';
 import { prewarmAudioPlayback } from './utils/videoEnhancer';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
@@ -68,6 +70,7 @@ export default function App() {
   const [frontView, setFrontView] = useState<FrontViewMode>('both');
   const [liveCount, setLiveCount] = useState<number>(1);
   const [isDashboardOpen, setIsDashboardOpen] = useState(false);
+  const [dashboardInitialTab, setDashboardInitialTab] = useState<DashboardTabId>('secret_room');
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
   const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
@@ -123,7 +126,36 @@ export default function App() {
       if (fbUser && fbUser.emailVerified) {
         try {
           const profile = await ensureAbatUserProfile(fbUser);
-          setUser(profile);
+          let resolvedUser = profile;
+          try {
+            const idToken = await fbUser.getIdToken();
+            const synced = await syncFirebaseSession(idToken, profile);
+            if (synced?.user) {
+              const su = synced.user;
+              resolvedUser = {
+                ...profile,
+                ...su,
+                fullName:
+                  (profile.fullName && profile.fullName !== 'የንስሐ ልጅ' ? profile.fullName : '') ||
+                  su.fullName ||
+                  profile.fullName,
+                baptismalName:
+                  (profile.baptismalName && profile.baptismalName !== profile.fullName ? profile.baptismalName : '') ||
+                  (su.baptismalName && su.baptismalName !== su.fullName ? su.baptismalName : '') ||
+                  profile.baptismalName ||
+                  su.baptismalName,
+                phone: profile.phone?.trim() || su.phone?.trim() || '',
+                role:
+                  profile.role === 'admin' || su.role === 'admin'
+                    ? 'admin'
+                    : profile.role === 'priest' || su.role === 'priest'
+                    ? 'priest'
+                    : profile.role || su.role,
+                isAuthenticated: true,
+              };
+            }
+          } catch {}
+          setUser(resolvedUser);
         } catch (err: any) {
           console.warn('Firebase profile sync notice:', err?.message || err);
         }
@@ -262,6 +294,7 @@ export default function App() {
     try {
       window.history.pushState({ frontView, modal: 'dashboard' }, '');
     } catch {}
+    setDashboardInitialTab('secret_room');
     setIsDashboardOpen(true);
   };
 
@@ -404,6 +437,7 @@ export default function App() {
             onShareSite={handleShareSite}
             onOpenContactsInvite={() => setIsInviteModalOpen(true)}
             onOpenInstall={handleQuickInstall}
+            initialTab={dashboardInitialTab}
           />
         )}
 
@@ -413,6 +447,11 @@ export default function App() {
             onClose={() => setIsAuthModalOpen(false)}
             currentUser={user}
             onUpdateUser={setUser}
+            onOpenMembersRegistry={() => {
+              setIsAuthModalOpen(false);
+              setDashboardInitialTab('children');
+              setIsDashboardOpen(true);
+            }}
           />
         )}
 

@@ -298,6 +298,36 @@ export async function updateUserProfile(payload: Partial<UserProfile>): Promise<
   return data.user;
 }
 
+export async function syncFirebaseSession(
+  idToken: string,
+  profileOverrides?: Partial<UserProfile>
+): Promise<{ user: UserProfile; token: string } | null> {
+  try {
+    const data = await safeFetchJson<{ user: UserProfile; token: string; recoveryRecord?: string }>(
+      '/api/auth/firebase-session',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idToken,
+          fullName: profileOverrides?.fullName,
+          baptismalName: profileOverrides?.baptismalName,
+          phone: profileOverrides?.phone,
+          confessorPriest: profileOverrides?.confessorPriest,
+          confessionStage: profileOverrides?.confessionStage,
+          role: profileOverrides?.role,
+        }),
+      },
+      12000
+    );
+    if (data.token) setAuthToken(data.token);
+    if (data.user) saveUserSnapshot(data.user, data.recoveryRecord);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 export async function logoutUser(): Promise<void> {
   const token = getAuthToken();
   if (token) {
@@ -919,3 +949,163 @@ export async function organizeMembersDirectory(): Promise<MemberDirectoryPayload
     20000
   );
 }
+
+export async function syncMembersWithBackend(
+  members: MemberDirectoryRecord[]
+): Promise<MemberDirectoryPayload | null> {
+  const token = getAuthToken();
+  if (!token) return null;
+  try {
+    return await safeFetchJson<MemberDirectoryPayload>(
+      '/api/admin/sync-members',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ members }),
+      },
+      20000
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function updateMemberDirectoryRecord(
+  memberId: string,
+  updates: {
+    secularName?: string;
+    spiritualName?: string;
+    phone?: string;
+    role?: UserProfile['role'];
+    confessorPriest?: string;
+    confessionStage?: string;
+  }
+): Promise<MemberDirectoryPayload & { member?: MemberDirectoryRecord }> {
+  const token = getAuthToken();
+  if (!token) {
+    throw new Error('መረጃውን ለማሻሻል በቀሲስ/አስተዳዳሪ አካውንት መግባት ያስፈልጋል።');
+  }
+  return safeFetchJson<MemberDirectoryPayload & { member?: MemberDirectoryRecord }>(
+    `/api/admin/members/${encodeURIComponent(memberId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(updates),
+    },
+    15000
+  );
+}
+
+function normPhoneClient(phone: string): string {
+  const clean = String(phone || '').replace(/[\s\-()]+/g, '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('+251') && clean.length >= 13) return `0${clean.slice(4)}`;
+  if (clean.startsWith('251') && clean.length >= 12) return `0${clean.slice(3)}`;
+  return clean.toLowerCase();
+}
+
+export function mergeMemberDirectories(
+  serverMembers: MemberDirectoryRecord[],
+  fbUsers: UserProfile[],
+  registryMembers: MemberDirectoryRecord[]
+): { members: MemberDirectoryRecord[]; stats: MemberDirectoryPayload['stats'] } {
+  const merged: MemberDirectoryRecord[] = [];
+
+  const upsert = (incoming: MemberDirectoryRecord) => {
+    const pKey = normPhoneClient(incoming.phone);
+    const eKey = (incoming.email || '').trim().toLowerCase();
+    const idKey = (incoming.id || '').trim();
+
+    const match = merged.find(
+      (m) =>
+        (idKey && m.id === idKey) ||
+        (pKey && normPhoneClient(m.phone) === pKey) ||
+        (eKey && m.email && m.email.trim().toLowerCase() === eKey)
+    );
+
+    if (!match) {
+      merged.push({
+        ...incoming,
+        sources: [...(incoming.sources || [])],
+      });
+      return;
+    }
+
+    if (incoming.secularName && (!match.secularName || match.secularName === '—' || match.secularName === 'ተጠቃሚ')) {
+      match.secularName = incoming.secularName;
+    }
+    if (
+      incoming.spiritualName &&
+      (!match.spiritualName || match.spiritualName === match.secularName || match.spiritualName === 'የንስሐ ልጅ')
+    ) {
+      match.spiritualName = incoming.spiritualName;
+    }
+    if (incoming.phone && !match.phone) match.phone = incoming.phone;
+    if (incoming.email && !match.email) match.email = incoming.email;
+    if (incoming.role === 'admin' || (incoming.role === 'priest' && match.role !== 'admin')) {
+      match.role = incoming.role;
+    }
+    if (incoming.confessorPriest && !match.confessorPriest) {
+      match.confessorPriest = incoming.confessorPriest;
+    }
+    if (incoming.confessionStage && !match.confessionStage) {
+      match.confessionStage = incoming.confessionStage;
+    }
+    match.confessionCount = Math.max(match.confessionCount || 0, incoming.confessionCount || 0);
+    match.walletTotalGiven = Math.max(match.walletTotalGiven || 0, incoming.walletTotalGiven || 0);
+    if (incoming.lastUpdatedAt && (!match.lastUpdatedAt || incoming.lastUpdatedAt > match.lastUpdatedAt)) {
+      match.lastUpdatedAt = incoming.lastUpdatedAt;
+    }
+    for (const s of incoming.sources || []) {
+      if (s && !match.sources.includes(s)) match.sources.push(s);
+    }
+  };
+
+  for (const m of serverMembers || []) upsert(m);
+  for (const u of fbUsers || []) {
+    upsert({
+      id: u.id,
+      secularName: u.fullName,
+      spiritualName: u.baptismalName,
+      phone: u.phone,
+      email: u.email,
+      role: u.role,
+      confessorPriest: u.confessorPriest,
+      confessionStage: u.confessionStage,
+      sources: ['Google / Cloud', 'የተመዘገበ አካውንት'],
+      confessionCount: 0,
+      walletTotalGiven: 0,
+      lastUpdatedAt: new Date().toISOString(),
+    });
+  }
+  for (const r of registryMembers || []) upsert(r);
+
+  merged.sort((a, b) => {
+    const rank = (r: UserProfile['role']) => (r === 'priest' ? 0 : r === 'admin' ? 1 : r === 'deacon' ? 2 : 3);
+    const d = rank(a.role) - rank(b.role);
+    if (d !== 0) return d;
+    return (a.secularName || a.spiritualName || '').localeCompare(b.secularName || b.spiritualName || '', 'am');
+  });
+
+  const stats: MemberDirectoryPayload['stats'] = {
+    totalMembers: merged.length,
+    withPhoneCount: merged.filter((m) => Boolean(m.phone && m.phone.trim())).length,
+    registeredAccountsCount: merged.filter(
+      (m) =>
+        m.sources.includes('የተመዘገበ አካውንት') ||
+        m.sources.includes('Google / Cloud') ||
+        m.sources.includes('Firestore')
+    ).length,
+    confessionMembersCount: merged.filter((m) => m.sources.includes('የንስሐ ቀጠሮ')).length,
+    contactsCount: merged.filter((m) => m.sources.includes('የስልክ ማውጫ')).length,
+  };
+
+  return { members: merged, stats };
+}
+

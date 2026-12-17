@@ -118,6 +118,107 @@
         "updatedAt"
       ]
     },
+    "AbatMemberRegistry": {
+      "title": "AbatMemberRegistry",
+      "description": "Master cloud-backed member registry storing secular name, baptismal name, and phone number strictly accessible to priests/admins.",
+      "type": "object",
+      "properties": {
+        "memberId": {
+          "type": "string",
+          "description": "Deterministic identifier for the member record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "secularName": {
+          "type": "string",
+          "description": "Member secular full name.",
+          "maxLength": 120
+        },
+        "spiritualName": {
+          "type": "string",
+          "description": "Member baptismal (Christian) name.",
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Member phone number.",
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional email address.",
+          "maxLength": 180
+        },
+        "role": {
+          "type": "string",
+          "enum": ["child", "deacon", "priest", "admin"],
+          "description": "Member role within the ministry."
+        },
+        "confessorPriest": {
+          "type": "string",
+          "description": "Confessor priest name.",
+          "maxLength": 120
+        },
+        "confessionStage": {
+          "type": "string",
+          "description": "Current spiritual stage label.",
+          "maxLength": 64
+        },
+        "sources": {
+          "type": "array",
+          "description": "Bounded registration/sync source labels (max 10).",
+          "maxItems": 10
+        },
+        "confessionCount": {
+          "type": "number",
+          "description": "Total confession bookings count."
+        },
+        "walletTotalGiven": {
+          "type": "number",
+          "description": "Total recorded contributions in ETB."
+        },
+        "registeredAtLabel": {
+          "type": "string",
+          "description": "ISO timestamp string when the record was registered or updated.",
+          "maxLength": 64
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who synced this record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when registry entry was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when registry entry was updated."
+        }
+      },
+      "required": [
+        "memberId",
+        "secularName",
+        "spiritualName",
+        "phone",
+        "email",
+        "role",
+        "confessorPriest",
+        "confessionStage",
+        "sources",
+        "confessionCount",
+        "walletTotalGiven",
+        "registeredAtLabel",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AbatRoom": {
       "title": "AbatRoom",
       "description": "Live assembly hall or secret confession room metadata synchronized with LiveKit.",
@@ -418,6 +519,10 @@
     "/abat_users/{userId}": {
       "schema": { "$ref": "#/entities/AbatUser" },
       "description": "User profile and PII documents isolated per owner and administrator."
+    },
+    "/abat_member_registry/{memberId}": {
+      "schema": { "$ref": "#/entities/AbatMemberRegistry" },
+      "description": "Unified permanent member directory (secular name, baptismal name, phone) strictly isolated to verified priests and admins."
     },
     "/abat_rooms/{roomId}": {
       "schema": { "$ref": "#/entities/AbatRoom" },

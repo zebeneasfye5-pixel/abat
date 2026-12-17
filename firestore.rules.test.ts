@@ -104,10 +104,19 @@ export const DIRTY_DOZEN_PAYLOADS = [
     expected: 'PERMISSION_DENIED',
   },
   {
-    name: '12. Unauthorized announcement creation by non-admin',
-    collection: 'abat_announcements',
+    name: '12. Unauthorized read/write or unbounded sources on abat_member_registry',
+    collection: 'abat_member_registry',
+    docId: 'mem_test_1',
     operation: 'create',
     auth: { uid: 'user_a', email: 'a@example.com', email_verified: true },
+    payload: {
+      memberId: 'mem_test_1',
+      secularName: 'User A',
+      spiritualName: 'Wolde',
+      phone: '0911000000',
+      sources: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k'],
+    },
     expected: 'PERMISSION_DENIED',
   },
 ];
+

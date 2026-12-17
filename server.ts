@@ -6,7 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketServer, WebSocket, RawData } from 'ws';
 
 dotenv.config();
 
@@ -15,6 +15,9 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const server = http.createServer(app);
+server.on('connection', (socket) => {
+  socket.setNoDelay(true);
+});
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json({ limit: '10mb' }));
@@ -2522,13 +2525,19 @@ function findAvailableSeat(roomSet: Set<RoomClient>, preferredRaw?: unknown, exc
   return null;
 }
 
-function safeWsSend(ws: WebSocket, serialized: string, priority: 'high' | 'normal' | 'low' = 'high') {
-  // Backpressure guard: strictly prioritize audio/signaling ahead of JPEG video frames so slow 4G links never stall audio
+function safeWsSend(ws: WebSocket, payload: string | Buffer, priority: 'high' | 'audio' | 'normal' | 'low' = 'high') {
+  // Backpressure guard: protect real-time voice from TCP bufferbloat & drop low-priority video first
   if (ws.readyState !== WebSocket.OPEN) return;
   const maxBuffered =
-    priority === 'high' ? 1_500_000 : priority === 'normal' ? 380_000 : 32_000;
+    priority === 'high'
+      ? 1_500_000
+      : priority === 'audio'
+      ? 48_000
+      : priority === 'normal'
+      ? 380_000
+      : 16_000;
   if (ws.bufferedAmount < maxBuffered) {
-    ws.send(serialized);
+    ws.send(payload);
   }
 }
 
@@ -2570,7 +2579,9 @@ const wsHeartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(wsHeartbeat));
 
-wss.on('connection', (ws: WebSocket) => {
+wss.on('connection', (ws: WebSocket, req) => {
+  (req?.socket as any)?.setNoDelay?.(true);
+  ((ws as any)?._socket)?.setNoDelay?.(true);
   const extWs = ws as WebSocket & { __clientRef?: RoomClient; __isAlive?: boolean };
   extWs.__isAlive = true;
   ws.on('pong', () => {
@@ -2579,7 +2590,39 @@ wss.on('connection', (ws: WebSocket) => {
 
   let currentClient: RoomClient | null = null;
 
-  ws.on('message', (messageRaw: string) => {
+  ws.on('message', (messageRaw: RawData, isBinary: boolean) => {
+    if (isBinary) {
+      if (!currentClient) return;
+      const roomSet = activeRooms.get(currentClient.roomId);
+      if (!roomSet) return;
+      const isMass = roomSet.size > MAX_DIRECT_MESH_PEERS;
+      if (isMass && !currentClient.onStage && currentClient.role !== 'priest') return;
+
+      const buf = Buffer.isBuffer(messageRaw)
+        ? messageRaw
+        : Array.isArray(messageRaw)
+        ? Buffer.concat(messageRaw)
+        : Buffer.from(messageRaw as ArrayBuffer);
+
+      // Binary audio uplink: [0x01, srLo, srHi, ...adpcmBytes] -> Downlink: [0x02, peerIdLen, ...peerId, srLo, srHi, ...adpcmBytes]
+      if (buf.length > 8 && buf[0] === 0x01) {
+        const peerIdBuf = Buffer.from(currentClient.userId.slice(0, 120), 'utf-8');
+        const bodyLen = Math.min(buf.length - 1, 16_384);
+        const downFrame = Buffer.allocUnsafe(2 + peerIdBuf.length + bodyLen);
+        downFrame[0] = 0x02;
+        downFrame[1] = peerIdBuf.length;
+        peerIdBuf.copy(downFrame, 2);
+        buf.copy(downFrame, 2 + peerIdBuf.length, 1, 1 + bodyLen);
+
+        roomSet.forEach((client) => {
+          if (client.ws !== ws) {
+            safeWsSend(client.ws, downFrame, 'audio');
+          }
+        });
+      }
+      return;
+    }
+
     try {
       const payload = JSON.parse(messageRaw.toString());
 
@@ -2925,18 +2968,19 @@ wss.on('connection', (ws: WebSocket) => {
           senderPeerId: currentClient.userId,
           pcm16: payload.pcm16.slice(0, 48_000),
           sr: Number(payload.sr || 16000),
+          codec: payload.codec === 'adpcm' ? 'adpcm' : 'pcm16',
         });
         roomSet.forEach((client) => {
           if (client.ws !== ws) {
-            safeWsSend(client.ws, audioMsg, 'high');
+            safeWsSend(client.ws, audioMsg, 'audio');
           }
         });
       }
 
-      // H. Client Keepalive Ping (prevents NAT/proxy idle disconnect)
+      // H. Client Keepalive Ping (prevents NAT/proxy idle disconnect & echoes client timestamp for live RTT measurement)
       else if (payload.type === 'ws-ping') {
         extWs.__isAlive = true;
-        safeWsSend(ws, JSON.stringify({ type: 'ws-pong' }));
+        safeWsSend(ws, JSON.stringify({ type: 'ws-pong', t: payload.t ?? null }));
       }
 
       // I. Explicit Leave Room

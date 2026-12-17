@@ -43,6 +43,17 @@ import {
 import { toggleSpiritualHymn, stopSpiritualHymn, playChurchBell } from '../utils/audio';
 import { WsMediaAudioPlayer, WsMediaSender } from '../utils/wsMediaRelay';
 import {
+  NetworkTier,
+  detectInitialNetworkTier,
+  getAudioProfileForTier,
+  classifyLiveNetworkTier,
+  getVoiceOptimizedAudioConstraints,
+  preferRobustOpusSdp,
+  applyReceiverPlayoutHint,
+  applySenderVoiceFirstQoS,
+  extractPcQualityStats,
+} from '../utils/networkAudio';
+import {
   VideoEnhancerFilters,
   VideoLightMode,
   DetectedLighting,
@@ -72,46 +83,8 @@ type VideoQualityPreset = '1080p' | '720p' | '360p';
 const QUALITY_MAP: Record<VideoQualityPreset, { width: number; height: number; maxBitrate: number; label: string }> = {
   '1080p': { width: 1920, height: 1080, maxBitrate: 1_800_000, label: 'Ultra HD 1080p' },
   '720p': { width: 1280, height: 720, maxBitrate: 950_000, label: 'HD 720p (ቀንና ሌሊት)' },
-  '360p': { width: 640, height: 360, maxBitrate: 380_000, label: 'ፈጣን 360p' },
+  '360p': { width: 640, height: 360, maxBitrate: 320_000, label: 'ፈጣን 360p' },
 };
-
-function setSdpFmtpParam(line: string, key: string, value: string): string {
-  const re = new RegExp(`([;\\s])${key}=[^;\\r\\n]*`, 'i');
-  if (re.test(line)) {
-    return line.replace(re, `$1${key}=${value}`);
-  }
-  return `${line};${key}=${value}`;
-}
-
-function preferRobustOpusSdp(sdp?: string): string | undefined {
-  if (!sdp) return sdp;
-  const lines = sdp.split('\r\n');
-  const opusPt = lines
-    .map((line) => line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i)?.[1])
-    .find(Boolean);
-  if (!opusPt) return sdp;
-
-  const fmtpPrefix = `a=fmtp:${opusPt} `;
-  let replaced = false;
-  const nextLines = lines.map((line) => {
-    if (line.startsWith(fmtpPrefix)) {
-      replaced = true;
-      let next = setSdpFmtpParam(line, 'useinbandfec', '1');
-      next = setSdpFmtpParam(next, 'usedtx', '0');
-      next = setSdpFmtpParam(next, 'stereo', '0');
-      next = setSdpFmtpParam(next, 'maxaveragebitrate', '40000');
-      return next;
-    }
-    return line;
-  });
-  if (!replaced) {
-    const idx = nextLines.findIndex((l) => l.startsWith(`a=rtpmap:${opusPt} `));
-    if (idx !== -1) {
-      nextLines.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;stereo=0;maxaveragebitrate=40000`);
-    }
-  }
-  return nextLines.join('\r\n');
-}
 
 interface RemotePeer {
   peerId: string;
@@ -144,41 +117,37 @@ interface FloatingReaction {
   x: number;
 }
 
-async function applySenderPriority(sender: RTCRtpSender | undefined, kind: 'audio' | 'video', quality: VideoQualityPreset) {
-  if (!sender) return;
-  const targetBitrate = QUALITY_MAP[quality].maxBitrate;
-  try {
-    const params = sender.getParameters();
-    if (!params.encodings || params.encodings.length === 0) {
-      params.encodings = [{}];
-    }
-    if (kind === 'video') {
-      params.encodings.forEach((enc, idx) => {
-        if (idx === params.encodings.length - 1) {
-          enc.maxBitrate = targetBitrate;
-        } else {
-          enc.maxBitrate = Math.min(enc.maxBitrate || targetBitrate, targetBitrate);
-        }
-        enc.maxFramerate = quality === '360p' ? 24 : 30;
-        (enc as any).priority = 'low';
-        (enc as any).networkPriority = 'low';
-      });
-      (params as any).degradationPreference = 'balanced';
-    } else {
-      params.encodings[0].maxBitrate = 40_000;
-      (params.encodings[0] as any).priority = 'high';
-      (params.encodings[0] as any).networkPriority = 'high';
-    }
-    await sender.setParameters(params);
-  } catch {
-    // Browser may skip unsupported RTCRtpEncodingParameters gracefully
-  }
+async function applySenderPriority(
+  sender: RTCRtpSender | undefined,
+  kind: 'audio' | 'video',
+  quality: VideoQualityPreset,
+  tier: NetworkTier = 'good',
+  voiceOnlyMode = false
+) {
+  await applySenderVoiceFirstQoS(sender, kind, {
+    tier,
+    preferredVideoBitrate: QUALITY_MAP[quality].maxBitrate,
+    preferredVideoFps: quality === '360p' ? 24 : 30,
+    voiceOnlyMode,
+  });
 }
 
-async function applyStudioEncoderTuning(pc: RTCPeerConnection, quality: VideoQualityPreset) {
+async function applyStudioEncoderTuning(
+  pc: RTCPeerConnection,
+  quality: VideoQualityPreset,
+  tier: NetworkTier = 'good',
+  voiceOnlyMode = false
+) {
+  applyReceiverPlayoutHint(pc, tier);
   for (const sender of pc.getSenders()) {
     if (!sender.track) continue;
-    await applySenderPriority(sender, sender.track.kind === 'audio' ? 'audio' : 'video', quality);
+    await applySenderPriority(
+      sender,
+      sender.track.kind === 'audio' ? 'audio' : 'video',
+      quality,
+      tier,
+      voiceOnlyMode
+    );
   }
 }
 
@@ -447,7 +416,13 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
   const [showStageDetails, setShowStageDetails] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
-  const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('720p');
+  const [initialNetInfo] = useState(() => detectInitialNetworkTier());
+  const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>(() =>
+    initialNetInfo.tier === 'weak' ? '360p' : '720p'
+  );
+  const [networkTier, setNetworkTier] = useState<NetworkTier>(initialNetInfo.tier);
+  const [liveRttMs, setLiveRttMs] = useState<number | null>(initialNetInfo.rttMs ?? null);
+  const [voiceOnlyMode, setVoiceOnlyMode] = useState(false);
   const [lightMode, setLightMode] = useState<VideoLightMode>('auto');
   const [localDetectedLight, setLocalDetectedLight] = useState<DetectedLighting>('dim');
 
@@ -540,6 +515,11 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
   remotePeersRef.current = remotePeers;
   const videoQualityRef = useRef<VideoQualityPreset>(videoQuality);
   videoQualityRef.current = videoQuality;
+  const networkTierRef = useRef<NetworkTier>(networkTier);
+  networkTierRef.current = networkTier;
+  const voiceOnlyModeRef = useRef<boolean>(voiceOnlyMode);
+  voiceOnlyModeRef.current = voiceOnlyMode;
+  const wsRttMsRef = useRef<number | null>(liveRttMs);
   const lightModeRef = useRef<VideoLightMode>(lightMode);
   lightModeRef.current = lightMode;
   const liveKitActiveRef = useRef(liveKitActive);
@@ -547,6 +527,46 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
 
   const meetingContainerRef = useRef<HTMLDivElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  const syncAllConnectionsQoS = useCallback(
+    (tier: NetworkTier, quality: VideoQualityPreset, voiceOnly: boolean) => {
+      wsAudioPlayerRef.current?.setNetworkTier(voiceOnly ? 'weak' : tier);
+      peerConnectionsRef.current.forEach((pc) => {
+        applyStudioEncoderTuning(pc, quality, tier, voiceOnly);
+      });
+      if (liveKitRoomRef.current?.localParticipant) {
+        liveKitRoomRef.current.localParticipant.trackPublications?.forEach((pub: any) => {
+          if (pub.track?.sender) {
+            const kind = pub.track.kind === 'audio' ? 'audio' : 'video';
+            applySenderPriority(pub.track.sender, kind, quality, tier, voiceOnly);
+          }
+        });
+      }
+      const videoTrack = localStreamRef.current?.getVideoTracks()[0];
+      if (videoTrack && !voiceOnly) {
+        if (tier === 'weak') {
+          videoTrack
+            .applyConstraints({
+              width: { ideal: 426, max: 640 },
+              height: { ideal: 240, max: 360 },
+              frameRate: { ideal: 12, max: 15 },
+            })
+            .catch(() => {});
+        } else {
+          const spec = QUALITY_MAP[quality];
+          const targetFps = tier === 'moderate' ? 20 : quality === '360p' ? 24 : 30;
+          videoTrack
+            .applyConstraints({
+              width: { ideal: spec.width },
+              height: { ideal: spec.height },
+              frameRate: { ideal: targetFps, max: 30 },
+            })
+            .catch(() => {});
+        }
+      }
+    },
+    []
+  );
 
   const handlePeerVideoHealthChange = useCallback((peerId: string, hasDecodedFrames: boolean) => {
     webrtcVideoHealthRef.current.set(peerId, hasDecodedFrames);
@@ -685,6 +705,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
     };
 
     pc.ontrack = (event) => {
+      applyReceiverPlayoutHint(pc, networkTierRef.current);
       syncStreamState(event.track, !event.track.muted);
       event.track.onunmute = () => syncStreamState(event.track, true);
     };
@@ -698,7 +719,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
         prev.map((p) => (p.peerId === targetPeerId ? { ...p, connectionState: state } : p))
       );
       if (state === 'connected' || state === 'completed') {
-        applyStudioEncoderTuning(pc, videoQualityRef.current);
+        applyStudioEncoderTuning(pc, videoQualityRef.current, networkTierRef.current, voiceOnlyModeRef.current);
       } else if (
         pc.iceConnectionState === 'disconnected' ||
         pc.connectionState === 'disconnected' ||
@@ -727,7 +748,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
         pendingRenegotiationRef.current.delete(targetPeerId);
         try {
           const offer = await pc.createOffer();
-          const tunedSdp = preferRobustOpusSdp(offer.sdp);
+          const profile = getAudioProfileForTier(networkTierRef.current);
+          const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+            maxAverageBitrate: profile.opusMaxBitrate,
+            ptime: profile.opusPtime,
+            useDtx: profile.opusDtx,
+          });
           const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
           await pc.setLocalDescription(tunedOffer);
           wsRef.current.send(
@@ -768,43 +794,41 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
         return null;
       }
 
-      const hdAudioConstraints: MediaTrackConstraints = {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-        sampleRate: 48000,
-      };
+      const hdAudioConstraints = getVoiceOptimizedAudioConstraints();
 
       const initialSpec = QUALITY_MAP[videoQualityRef.current];
+      const initialTier = networkTierRef.current;
       const attempts: Array<{ constraints: MediaStreamConstraints; label: string }> = [
         {
           label: initialSpec.label,
           constraints: {
             video: {
               facingMode: 'user',
-              width: { ideal: initialSpec.width, min: 320 },
-              height: { ideal: initialSpec.height, min: 180 },
-              frameRate: { ideal: videoQualityRef.current === '360p' ? 24 : 30, max: 30 },
+              width: { ideal: initialTier === 'weak' ? 426 : initialSpec.width, min: 240 },
+              height: { ideal: initialTier === 'weak' ? 240 : initialSpec.height, min: 180 },
+              frameRate: {
+                ideal: initialTier === 'weak' ? 15 : videoQualityRef.current === '360p' ? 24 : 30,
+                max: 30,
+              },
             },
             audio: hdAudioConstraints,
           },
         },
         {
           label: 'standard-cam-mic',
-          constraints: { video: { facingMode: 'user' }, audio: true },
+          constraints: { video: { facingMode: 'user' }, audio: hdAudioConstraints },
         },
         {
           label: 'any-cam-mic',
           constraints: { video: true, audio: true },
         },
         {
-          label: 'video-only',
-          constraints: { video: true },
+          label: 'audio-only',
+          constraints: { audio: hdAudioConstraints },
         },
         {
-          label: 'audio-only',
-          constraints: { audio: true },
+          label: 'video-only',
+          constraints: { video: true },
         },
       ];
 
@@ -846,6 +870,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
       prewarmAudioPlayback();
       if (!wsAudioPlayerRef.current) {
         wsAudioPlayerRef.current = new WsMediaAudioPlayer((blocked) => setAudioBlocked(blocked));
+        wsAudioPlayerRef.current.setNetworkTier(voiceOnlyModeRef.current ? 'weak' : networkTierRef.current);
       }
 
       let reconnectTimer: number | null = null;
@@ -1011,12 +1036,17 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
                   needsRenegotiation = true;
                 }
               }
-              await applyStudioEncoderTuning(pc, videoQualityRef.current);
+              await applyStudioEncoderTuning(pc, videoQualityRef.current, networkTierRef.current, voiceOnlyModeRef.current);
               if (needsRenegotiation) {
                 if (pc.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
                   try {
                     const offer = await pc.createOffer();
-                    const tunedSdp = preferRobustOpusSdp(offer.sdp);
+                    const profile = getAudioProfileForTier(networkTierRef.current);
+                    const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+                      maxAverageBitrate: profile.opusMaxBitrate,
+                      ptime: profile.opusPtime,
+                      useDtx: profile.opusDtx,
+                    });
                     const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
                     await pc.setLocalDescription(tunedOffer);
                     wsRef.current.send(
@@ -1193,6 +1223,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
       const connectWebSocket = () => {
         if (isCancelled) return;
         const ws = new WebSocket(getRealtimeWsUrl());
+        ws.binaryType = 'arraybuffer';
         wsRef.current = ws;
 
         if (diagTimer) clearTimeout(diagTimer);
@@ -1229,17 +1260,18 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
               baptismalName: effectiveName,
               role: user.role || 'attendee',
               isMicOn: isMicOnRef.current && Boolean(activeStream?.getAudioTracks().length),
-              isVideoOn: Boolean(activeStream?.getVideoTracks().length),
+              isVideoOn: !voiceOnlyModeRef.current && Boolean(activeStream?.getVideoTracks().length),
               seatNumber: selfSeatNumberRef.current,
             })
           );
+          ws.send(JSON.stringify({ type: 'ws-ping', t: Date.now() }));
 
           if (keepaliveTimer) clearInterval(keepaliveTimer);
           keepaliveTimer = window.setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'ws-ping' }));
+              ws.send(JSON.stringify({ type: 'ws-ping', t: Date.now() }));
             }
-          }, 15000);
+          }, 7000);
         };
 
         ws.onclose = () => {
@@ -1255,10 +1287,45 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
         };
 
         ws.onmessage = async (event) => {
+          if (event.data instanceof ArrayBuffer) {
+            if (liveKitRoomRef.current) return;
+            wsAudioPlayerRef.current?.playBinaryFrame(
+              event.data,
+              (senderPeerId) => {
+                if (senderPeerId === selfPeerIdRef.current) return true;
+                const senderPeer = remotePeersRef.current.find((p) => p.peerId === senderPeerId);
+                const audioBytesFlowing = webrtcAudioFlowingRef.current.get(senderPeerId) === true;
+                const hasLiveUnmutedTrack = Boolean(
+                  senderPeer?.stream?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
+                );
+                return Boolean(
+                  senderPeer &&
+                    (senderPeer.connectionState === 'connected' || senderPeer.connectionState === 'completed') &&
+                    audioBytesFlowing &&
+                    hasLiveUnmutedTrack
+                );
+              },
+              isGlobalAudioMutedRef.current
+            );
+            return;
+          }
+
           try {
             const data = JSON.parse(event.data);
 
             if (data.type === 'ws-pong') {
+              if (typeof data.t === 'number') {
+                const measured = Math.max(1, Math.min(9999, Date.now() - data.t));
+                wsRttMsRef.current = measured;
+                setLiveRttMs((prev) => (prev === null ? measured : Math.round(prev * 0.45 + measured * 0.55)));
+                if (remotePeersRef.current.length === 0) {
+                  const nextTier = classifyLiveNetworkTier({ rttMs: null, lossPct: 0, wsRttMs: measured });
+                  if (nextTier !== networkTierRef.current) {
+                    setNetworkTier(nextTier);
+                    wsAudioPlayerRef.current?.setNetworkTier(voiceOnlyModeRef.current ? 'weak' : nextTier);
+                  }
+                }
+              }
               return;
             } else if (data.type === 'request-video-relay') {
               if (liveKitRoomRef.current || !data.senderPeerId || data.senderPeerId === selfPeerIdRef.current) return;
@@ -1295,7 +1362,8 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
                   data.senderPeerId,
                   data.pcm16,
                   data.sr || 16000,
-                  isGlobalAudioMutedRef.current
+                  isGlobalAudioMutedRef.current,
+                  data.codec === 'adpcm' ? 'adpcm' : 'pcm16'
                 );
               }
               return;
@@ -1359,7 +1427,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
                   try {
                     const pc = createPeerConnection(p.peerId);
                     const offer = await pc.createOffer();
-                    const tunedSdp = preferRobustOpusSdp(offer.sdp);
+                    const profile = getAudioProfileForTier(networkTierRef.current);
+                    const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+                      maxAverageBitrate: profile.opusMaxBitrate,
+                      ptime: profile.opusPtime,
+                      useDtx: profile.opusDtx,
+                    });
                     const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
                     await pc.setLocalDescription(tunedOffer);
                     ws.send(
@@ -1476,7 +1549,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
                 await flushIceCandidates(senderId, pc);
                 if (isOffer) {
                   const answer = await pc.createAnswer();
-                  const tunedAnswerSdp = preferRobustOpusSdp(answer.sdp);
+                  const profile = getAudioProfileForTier(networkTierRef.current);
+                  const tunedAnswerSdp = preferRobustOpusSdp(answer.sdp, {
+                    maxAverageBitrate: profile.opusMaxBitrate,
+                    ptime: profile.opusPtime,
+                    useDtx: profile.opusDtx,
+                  });
                   const tunedAnswer = tunedAnswerSdp ? { type: answer.type, sdp: tunedAnswerSdp } : answer;
                   await pc.setLocalDescription(tunedAnswer);
                   ws.send(
@@ -1767,8 +1845,8 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
     return () => clearTimeout(settleTimer);
   }, [remotePeers, liveKitActive, webrtcAudioVerified]);
 
-  // Continuous RTP Stats Monitor (every 900ms):
-  // Verifies bidirectional WebRTC audio flow and activates instant WS audio/video relay if UDP stalls or lags.
+  // Continuous RTP Stats & Adaptive Network Monitor (every 600ms):
+  // Verifies bidirectional WebRTC audio flow, dynamically adapts video/Opus to protect voice on weak networks, and triggers ADPCM relay if UDP stalls.
   useEffect(() => {
     const activeStagePeers = remotePeers.filter((p) => p.onStage !== false || p.role === 'priest');
     if (activeStagePeers.length === 0 || !wsConnected || liveKitRoomRef.current || liveKitActive) return;
@@ -1779,6 +1857,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
       if (peersNow.length === 0) return;
 
       let allPeersAudioVerified = true;
+      let worstRttMs: number | null = null;
+      let worstLossPct = 0;
+
       for (const peer of peersNow) {
         const isConn = peer.connectionState === 'connected' || peer.connectionState === 'completed';
         if (!isConn) {
@@ -1787,7 +1868,7 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
         }
 
         const hasFrames = webrtcVideoHealthRef.current.get(peer.peerId) === true;
-        if (!hasFrames && peer.isVideoOn !== false && wsRef.current?.readyState === WebSocket.OPEN) {
+        if (!voiceOnlyModeRef.current && !hasFrames && peer.isVideoOn !== false && wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(
             JSON.stringify({
               type: 'request-video-relay',
@@ -1803,13 +1884,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
           continue;
         }
         try {
-          const stats = await pc.getStats();
-          let inboundAudioBytes = 0;
-          stats.forEach((report) => {
-            if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-              inboundAudioBytes += Number(report.bytesReceived || 0);
-            }
-          });
+          applyReceiverPlayoutHint(pc, networkTierRef.current);
+          const qStats = await extractPcQualityStats(pc);
+          if (qStats.rttMs !== null) {
+            worstRttMs = worstRttMs === null ? qStats.rttMs : Math.max(worstRttMs, qStats.rttMs);
+          }
+          worstLossPct = Math.max(worstLossPct, qStats.lossPct);
 
           const hasUnmutedTrack = Boolean(
             peer.stream?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
@@ -1817,13 +1897,13 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
           const prev = inboundAudioBytesRef.current.get(peer.peerId) || { bytes: 0, stalledChecks: 0 };
           const wasFlowing = webrtcAudioFlowingRef.current.get(peer.peerId) === true;
 
-          if (inboundAudioBytes > prev.bytes && hasUnmutedTrack) {
+          if (qStats.inboundAudioBytes > prev.bytes && hasUnmutedTrack) {
             webrtcAudioFlowingRef.current.set(peer.peerId, true);
-            inboundAudioBytesRef.current.set(peer.peerId, { bytes: inboundAudioBytes, stalledChecks: 0 });
+            inboundAudioBytesRef.current.set(peer.peerId, { bytes: qStats.inboundAudioBytes, stalledChecks: 0 });
           } else {
             const nextStalls = prev.stalledChecks + 1;
-            inboundAudioBytesRef.current.set(peer.peerId, { bytes: inboundAudioBytes, stalledChecks: nextStalls });
-            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 2;
+            inboundAudioBytesRef.current.set(peer.peerId, { bytes: qStats.inboundAudioBytes, stalledChecks: nextStalls });
+            const confirmedBroken = qStats.inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 2;
             if (peer.isMicOn && confirmedBroken) {
               allPeersAudioVerified = false;
               webrtcAudioFlowingRef.current.set(peer.peerId, false);
@@ -1840,30 +1920,14 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
           }
 
           if (isMicOnRef.current) {
-            let audioOutboundFound = false;
-            let packetsSent = 0;
-            stats.forEach((report) => {
-              if (report.type === 'outbound-rtp' && report.kind === 'audio') {
-                audioOutboundFound = true;
-                packetsSent += Number(report.packetsSent || 0);
-              }
-            });
-            if (!audioOutboundFound || packetsSent === 0) {
+            if (!qStats.outboundAudioFound || qStats.outboundAudioPackets === 0) {
               allPeersAudioVerified = false;
               setAudioRelayForced(true);
             }
           }
 
-          if (isVideoOnRef.current) {
-            let videoOutboundFound = false;
-            let framesSent = 0;
-            stats.forEach((report) => {
-              if (report.type === 'outbound-rtp' && report.kind === 'video') {
-                videoOutboundFound = true;
-                framesSent += Number(report.framesSent || 0);
-              }
-            });
-            if (!videoOutboundFound || framesSent === 0) {
+          if (isVideoOnRef.current && !voiceOnlyModeRef.current) {
+            if (!qStats.outboundVideoFound || qStats.outboundVideoFrames === 0) {
               setVideoRelayForced(true);
             }
           }
@@ -1871,17 +1935,31 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
           allPeersAudioVerified = false;
         }
       }
+
+      if (worstRttMs !== null) {
+        setLiveRttMs(worstRttMs);
+      }
+      const computedTier = classifyLiveNetworkTier({
+        rttMs: worstRttMs,
+        lossPct: worstLossPct,
+        wsRttMs: wsRttMsRef.current,
+      });
+      if (computedTier !== networkTierRef.current) {
+        setNetworkTier(computedTier);
+        syncAllConnectionsQoS(computedTier, videoQualityRef.current, voiceOnlyModeRef.current);
+      }
+
       setWebrtcAudioVerified(allPeersAudioVerified);
     };
 
-    const initialTimer = window.setTimeout(inspectMediaStats, 450);
-    const intervalTimer = window.setInterval(inspectMediaStats, 900);
+    const initialTimer = window.setTimeout(inspectMediaStats, 300);
+    const intervalTimer = window.setInterval(inspectMediaStats, 600);
 
     return () => {
       clearTimeout(initialTimer);
       clearInterval(intervalTimer);
     };
-  }, [remotePeers.length, wsConnected, liveKitActive]);
+  }, [remotePeers.length, wsConnected, liveKitActive, syncAllConnectionsQoS]);
 
   // Run WebSocket Media Sender whenever full WS Relay OR Video/Audio Relay Fallback is active (disabled whenever LiveKit is active)
   useEffect(() => {
@@ -1902,9 +1980,12 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
       getWs: () => wsRef.current,
       getVideoElement: () => localVideoRef.current,
       getLocalStream: () => screenStreamRef.current || localStreamRef.current,
-      isVideoEnabled: () => isVideoOnRef.current,
+      isVideoEnabled: () => isVideoOnRef.current && !voiceOnlyModeRef.current,
       isMicEnabled: () => isMicOnRef.current,
+      getNetworkTier: () => (voiceOnlyModeRef.current ? 'weak' : networkTierRef.current),
+      isVoiceOnlyMode: () => voiceOnlyModeRef.current,
       shouldSendVideo: () =>
+        !voiceOnlyModeRef.current &&
         !liveKitRoomRef.current &&
         !liveKitActiveRef.current &&
         isVideoOnRef.current &&
@@ -1964,29 +2045,47 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
 
   const handleChangeQuality = async (nextQuality: VideoQualityPreset) => {
     setVideoQuality(nextQuality);
-    const spec = QUALITY_MAP[nextQuality];
-    const targetFps = nextQuality === '360p' ? 24 : 30;
+    syncAllConnectionsQoS(networkTierRef.current, nextQuality, voiceOnlyModeRef.current);
     const videoTrack = localStreamRef.current?.getVideoTracks()[0];
     if (videoTrack) {
-      try {
-        await videoTrack.applyConstraints({
-          width: { ideal: spec.width },
-          height: { ideal: spec.height },
-          frameRate: { ideal: targetFps, max: 30 },
-        });
-        enhanceCameraTrackHardware(videoTrack, lightModeRef.current);
-      } catch {}
+      enhanceCameraTrackHardware(videoTrack, lightModeRef.current);
     }
-    if (liveKitRoomRef.current?.localParticipant?.videoTrackPublications) {
-      liveKitRoomRef.current.localParticipant.videoTrackPublications.forEach((pub: any) => {
-        if (pub.track?.sender) {
-          applySenderPriority(pub.track.sender, 'video', nextQuality);
-        }
+  };
+
+  const handleToggleVoiceOnlyMode = () => {
+    unlockRemoteAudio();
+    const nextVoiceOnly = !voiceOnlyMode;
+    setVoiceOnlyMode(nextVoiceOnly);
+    voiceOnlyModeRef.current = nextVoiceOnly;
+
+    const videoTracks = localStreamRef.current?.getVideoTracks() || [];
+    if (nextVoiceOnly) {
+      videoTracks.forEach((t) => {
+        t.enabled = false;
       });
+      if (liveKitRoomRef.current?.localParticipant?.videoTrackPublications) {
+        liveKitRoomRef.current.localParticipant.videoTrackPublications.forEach((pub: any) => {
+          pub.mute?.().catch(() => {});
+        });
+      }
+      isVideoOnRef.current = false;
+      setIsVideoOn(false);
+      broadcastMediaState({ isVideoOn: false });
+    } else {
+      videoTracks.forEach((t) => {
+        t.enabled = true;
+      });
+      if (liveKitRoomRef.current?.localParticipant?.videoTrackPublications) {
+        liveKitRoomRef.current.localParticipant.videoTrackPublications.forEach((pub: any) => {
+          pub.unmute?.().catch(() => {});
+        });
+      }
+      const hasCam = videoTracks.length > 0;
+      isVideoOnRef.current = hasCam;
+      setIsVideoOn(hasCam);
+      broadcastMediaState({ isVideoOn: hasCam });
     }
-    peerConnectionsRef.current.forEach((pc) => {
-      applyStudioEncoderTuning(pc, nextQuality);
-    });
+    syncAllConnectionsQoS(networkTierRef.current, videoQualityRef.current, nextVoiceOnly);
   };
 
   const handleCycleLightMode = () => {
@@ -2006,18 +2105,20 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
     setRequestingMedia(true);
     try {
       const spec = QUALITY_MAP[videoQuality];
+      const hdAudio = getVoiceOptimizedAudioConstraints();
       const candidates: MediaStreamConstraints[] = [
         {
           video: {
             facingMode,
-            width: { ideal: spec.width, min: 320 },
-            height: { ideal: spec.height, min: 180 },
-            frameRate: { ideal: videoQuality === '360p' ? 24 : 30, max: 30 },
+            width: { ideal: networkTierRef.current === 'weak' ? 426 : spec.width, min: 240 },
+            height: { ideal: networkTierRef.current === 'weak' ? 240 : spec.height, min: 180 },
+            frameRate: { ideal: networkTierRef.current === 'weak' ? 15 : videoQuality === '360p' ? 24 : 30, max: 30 },
           },
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 48000 },
+          audio: hdAudio,
         },
-        { video: { facingMode }, audio: true },
+        { video: { facingMode }, audio: hdAudio },
         { video: true, audio: true },
+        { audio: hdAudio },
         { video: true },
       ];
 
@@ -2120,11 +2221,16 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
               pc.addTrack(t, stream);
             }
           }
-          await applyStudioEncoderTuning(pc, videoQuality);
+          await applyStudioEncoderTuning(pc, videoQuality, networkTierRef.current, voiceOnlyModeRef.current);
           if (pc.signalingState === 'stable') {
             try {
               const offer = await pc.createOffer();
-              const tunedSdp = preferRobustOpusSdp(offer.sdp);
+              const profile = getAudioProfileForTier(networkTierRef.current);
+              const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+                maxAverageBitrate: profile.opusMaxBitrate,
+                ptime: profile.opusPtime,
+                useDtx: profile.opusDtx,
+              });
               const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
               await pc.setLocalDescription(tunedOffer);
               wsRef.current?.send(
@@ -2690,6 +2796,40 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
               <Layers className="w-4 h-4" />
             </button>
 
+            {/* Low-Bandwidth / Voice-First Toggle & Live Network Speed */}
+            <button
+              type="button"
+              onClick={handleToggleVoiceOnlyMode}
+              title="በጣም ደካማ ኔትወርክ ላይ ቪዲዮን በማቆም ድምፅ ብቻ በፍጥነት እንዲደርስ ያደርጋል"
+              className={`h-10 px-3 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 transition ${
+                voiceOnlyMode
+                  ? 'bg-emerald-600 border-emerald-400 text-stone-950 shadow-lg'
+                  : networkTier === 'weak'
+                  ? 'bg-amber-950/80 border-amber-500/70 text-amber-200'
+                  : 'bg-[#131926] border-slate-700/70 text-slate-200 hover:border-emerald-500/60'
+              }`}
+            >
+              <Zap className={`w-3.5 h-3.5 ${voiceOnlyMode ? 'text-stone-950' : networkTier === 'weak' ? 'text-amber-400' : 'text-emerald-400'}`} />
+              <span className="whitespace-nowrap">
+                {voiceOnlyMode ? 'ድምፅ ብቻ (በርቷል)' : 'ደካማ ኔት (ድምፅ)'}
+              </span>
+              {liveRttMs !== null && (
+                <span
+                  className={`hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded ${
+                    voiceOnlyMode
+                      ? 'bg-stone-950/20 text-stone-950'
+                      : networkTier === 'weak'
+                      ? 'bg-red-950/80 text-red-200'
+                      : networkTier === 'moderate'
+                      ? 'bg-amber-950/80 text-amber-200'
+                      : 'bg-emerald-950/80 text-emerald-300'
+                  }`}
+                >
+                  {liveRttMs}ms
+                </span>
+              )}
+            </button>
+
             {/* Raise Hand Button */}
             <button
               type="button"
@@ -2782,7 +2922,9 @@ export const AssemblyHall: React.FC<AssemblyHallProps> = ({ user, onLiveCountCha
                   <span>{wsConnected ? 'ሰርቨር ተገናኝቷል' : 'በመገናኘት ላይ...'}</span>
                 </span>
                 <span className="px-2.5 py-1 rounded-lg bg-[#131926] border border-slate-700/70 text-amber-300 font-bold">
-                  {broadcastMode === 'livekit-sfu' ? 'LiveKit SFU' : `${QUALITY_MAP[videoQuality].label}`}
+                  {broadcastMode === 'livekit-sfu'
+                    ? 'LiveKit SFU'
+                    : `${getAudioProfileForTier(networkTier).labelAm}${liveRttMs !== null ? ` · ${liveRttMs}ms` : ''}`}
                 </span>
               </div>
 

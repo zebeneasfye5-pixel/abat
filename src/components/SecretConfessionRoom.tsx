@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Shield, Lock, Video, VideoOff, Mic, MicOff, PhoneOff, Check, Sparkles, KeyRound, Flame, Volume2, RefreshCw, Maximize2, Minimize2, Sun, Moon, Eye } from 'lucide-react';
+import { Shield, Lock, Video, VideoOff, Mic, MicOff, PhoneOff, Check, Sparkles, KeyRound, Flame, Volume2, RefreshCw, Maximize2, Minimize2, Sun, Moon, Eye, Zap } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { UserProfile, ConfessionBooking } from '../types';
 import {
@@ -13,6 +13,17 @@ import {
 import { playChurchBell, speakBlessingPrayer } from '../utils/audio';
 import { WsMediaAudioPlayer, WsMediaSender } from '../utils/wsMediaRelay';
 import {
+  NetworkTier,
+  detectInitialNetworkTier,
+  getAudioProfileForTier,
+  classifyLiveNetworkTier,
+  getVoiceOptimizedAudioConstraints,
+  preferRobustOpusSdp,
+  applyReceiverPlayoutHint,
+  applySenderVoiceFirstQoS,
+  extractPcQualityStats,
+} from '../utils/networkAudio';
+import {
   VideoEnhancerFilters,
   VideoLightMode,
   DetectedLighting,
@@ -25,70 +36,18 @@ import {
 } from '../utils/videoEnhancer';
 import sacredSanctuaryImg from '../assets/images/sacred_confession_sanctuary_1794468348510.jpg';
 
-function setSdpFmtpParam(line: string, key: string, value: string): string {
-  const re = new RegExp(`([;\\s])${key}=[^;\\r\\n]*`, 'i');
-  if (re.test(line)) {
-    return line.replace(re, `$1${key}=${value}`);
-  }
-  return `${line};${key}=${value}`;
-}
-
-function preferRobustOpusSdp(sdp?: string): string | undefined {
-  if (!sdp) return sdp;
-  const lines = sdp.split('\r\n');
-  const opusPt = lines
-    .map((line) => line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i)?.[1])
-    .find(Boolean);
-  if (!opusPt) return sdp;
-
-  const fmtpPrefix = `a=fmtp:${opusPt} `;
-  let replaced = false;
-  const nextLines = lines.map((line) => {
-    if (line.startsWith(fmtpPrefix)) {
-      replaced = true;
-      let next = setSdpFmtpParam(line, 'useinbandfec', '1');
-      next = setSdpFmtpParam(next, 'usedtx', '0');
-      next = setSdpFmtpParam(next, 'stereo', '0');
-      next = setSdpFmtpParam(next, 'maxaveragebitrate', '40000');
-      return next;
-    }
-    return line;
+async function applySecretSenderPriority(
+  sender: RTCRtpSender | undefined,
+  kind: 'audio' | 'video',
+  tier: NetworkTier = 'good',
+  voiceOnlyMode = false
+) {
+  await applySenderVoiceFirstQoS(sender, kind, {
+    tier,
+    preferredVideoBitrate: 900_000,
+    preferredVideoFps: 30,
+    voiceOnlyMode,
   });
-  if (!replaced) {
-    const idx = nextLines.findIndex((l) => l.startsWith(`a=rtpmap:${opusPt} `));
-    if (idx !== -1) {
-      nextLines.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;stereo=0;maxaveragebitrate=40000`);
-    }
-  }
-  return nextLines.join('\r\n');
-}
-
-async function applySecretSenderPriority(sender: RTCRtpSender | undefined, kind: 'audio' | 'video') {
-  if (!sender) return;
-  try {
-    const params = sender.getParameters();
-    if (!params.encodings || params.encodings.length === 0) {
-      params.encodings = [{}];
-    }
-    if (kind === 'video') {
-      params.encodings.forEach((enc, idx) => {
-        if (idx === params.encodings.length - 1) {
-          enc.maxBitrate = 900_000;
-        } else {
-          enc.maxBitrate = Math.min(enc.maxBitrate || 900_000, 900_000);
-        }
-        enc.maxFramerate = 30;
-        (enc as any).priority = 'low';
-        (enc as any).networkPriority = 'low';
-      });
-      (params as any).degradationPreference = 'balanced';
-    } else {
-      params.encodings[0].maxBitrate = 40_000;
-      (params.encodings[0] as any).priority = 'high';
-      (params.encodings[0] as any).networkPriority = 'high';
-    }
-    await sender.setParameters(params);
-  } catch {}
 }
 
 interface SecretConfessionRoomProps {
@@ -130,6 +89,10 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
   const [wsConnected, setWsConnected] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [liveKitActive, setLiveKitActive] = useState(false);
+  const [initialNetInfo] = useState(() => detectInitialNetworkTier());
+  const [networkTier, setNetworkTier] = useState<NetworkTier>(initialNetInfo.tier);
+  const [liveRttMs, setLiveRttMs] = useState<number | null>(initialNetInfo.rttMs ?? null);
+  const [voiceOnlyMode, setVoiceOnlyMode] = useState(false);
   const [lightMode, setLightMode] = useState<VideoLightMode>('auto');
   const [localDetectedLight, setLocalDetectedLight] = useState<DetectedLighting>('dim');
   const [remoteDetectedLight, setRemoteDetectedLight] = useState<DetectedLighting>('dim');
@@ -185,8 +148,47 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
   remoteIsVideoOnRef.current = remoteIsVideoOn;
   const liveKitActiveRef = useRef(liveKitActive);
   liveKitActiveRef.current = liveKitActive;
+  const networkTierRef = useRef<NetworkTier>(networkTier);
+  networkTierRef.current = networkTier;
+  const voiceOnlyModeRef = useRef<boolean>(voiceOnlyMode);
+  voiceOnlyModeRef.current = voiceOnlyMode;
+  const wsRttMsRef = useRef<number | null>(liveRttMs);
   const lightModeRef = useRef<VideoLightMode>(lightMode);
   lightModeRef.current = lightMode;
+
+  const syncSecretConnectionsQoS = (tier: NetworkTier, voiceOnly: boolean) => {
+    wsAudioPlayerRef.current?.setNetworkTier(voiceOnly ? 'weak' : tier);
+    if (pcRef.current) {
+      applyReceiverPlayoutHint(pcRef.current, tier);
+      pcRef.current.getSenders().forEach((sender) => {
+        if (!sender.track) return;
+        applySecretSenderPriority(sender, sender.track.kind === 'audio' ? 'audio' : 'video', tier, voiceOnly);
+      });
+    }
+    if (liveKitRoomRef.current?.localParticipant) {
+      liveKitRoomRef.current.localParticipant.trackPublications?.forEach((pub: any) => {
+        if (pub.track?.sender) {
+          applySecretSenderPriority(pub.track.sender, pub.track.kind === 'audio' ? 'audio' : 'video', tier, voiceOnly);
+        }
+      });
+    }
+    const videoTrack = streamRef.current?.getVideoTracks()[0];
+    if (videoTrack && !voiceOnly) {
+      if (tier === 'weak') {
+        videoTrack
+          .applyConstraints({ width: { ideal: 426, max: 640 }, height: { ideal: 240, max: 360 }, frameRate: { ideal: 12, max: 15 } })
+          .catch(() => {});
+      } else {
+        videoTrack
+          .applyConstraints({
+            width: { ideal: tier === 'moderate' ? 640 : 1280 },
+            height: { ideal: tier === 'moderate' ? 360 : 720 },
+            frameRate: { ideal: tier === 'moderate' ? 20 : 30, max: 30 },
+          })
+          .catch(() => {});
+      }
+    }
+  };
 
   const unlockSecretAudio = () => {
     prewarmAudioPlayback();
@@ -289,9 +291,15 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       pcRef.current = pc;
 
       const applyEncoderParams = (conn: RTCPeerConnection) => {
+        applyReceiverPlayoutHint(conn, networkTierRef.current);
         conn.getSenders().forEach((sender) => {
           if (!sender.track) return;
-          applySecretSenderPriority(sender, sender.track.kind === 'audio' ? 'audio' : 'video');
+          applySecretSenderPriority(
+            sender,
+            sender.track.kind === 'audio' ? 'audio' : 'video',
+            networkTierRef.current,
+            voiceOnlyModeRef.current
+          );
         });
       };
 
@@ -401,7 +409,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           pendingRenegotiationRef.current = false;
           try {
             const offer = await pc.createOffer();
-            const tunedSdp = preferRobustOpusSdp(offer.sdp);
+            const profile = getAudioProfileForTier(networkTierRef.current);
+            const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+              maxAverageBitrate: profile.opusMaxBitrate,
+              ptime: profile.opusPtime,
+              useDtx: profile.opusDtx,
+            });
             const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
             await pc.setLocalDescription(tunedOffer);
             ws.send(
@@ -433,6 +446,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       prewarmAudioPlayback();
       if (!wsAudioPlayerRef.current) {
         wsAudioPlayerRef.current = new WsMediaAudioPlayer((blocked) => setAudioBlocked(blocked));
+        wsAudioPlayerRef.current.setNetworkTier(voiceOnlyModeRef.current ? 'weak' : networkTierRef.current);
       }
 
       let reconnectTimer: number | null = null;
@@ -485,22 +499,22 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       const acquireSecretMedia = async (): Promise<MediaStream | null> => {
         let stream: MediaStream | null = null;
         if (navigator.mediaDevices?.getUserMedia) {
-          const hdAudio: MediaTrackConstraints = {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            sampleRate: 48000,
-            channelCount: 1,
-          };
+          const hdAudio = getVoiceOptimizedAudioConstraints();
+          const initialTier = networkTierRef.current;
           const candidates: MediaStreamConstraints[] = [
             {
-              video: { facingMode: 'user', width: { ideal: 1280, min: 320 }, height: { ideal: 720, min: 180 }, frameRate: { ideal: 30, max: 30 } },
+              video: {
+                facingMode: 'user',
+                width: { ideal: initialTier === 'weak' ? 426 : 1280, min: 240 },
+                height: { ideal: initialTier === 'weak' ? 240 : 720, min: 180 },
+                frameRate: { ideal: initialTier === 'weak' ? 15 : 30, max: 30 },
+              },
               audio: hdAudio,
             },
-            { video: { facingMode: 'user' }, audio: true },
+            { video: { facingMode: 'user' }, audio: hdAudio },
             { video: true, audio: true },
+            { audio: hdAudio },
             { video: true },
-            { audio: true },
           ];
           for (const c of candidates) {
             try {
@@ -601,7 +615,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               if (pcRef.current.signalingState === 'stable' && wsRef.current?.readyState === WebSocket.OPEN) {
                 try {
                   const offer = await pcRef.current.createOffer();
-                  const tunedSdp = preferRobustOpusSdp(offer.sdp);
+                  const profile = getAudioProfileForTier(networkTierRef.current);
+                  const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+                    maxAverageBitrate: profile.opusMaxBitrate,
+                    ptime: profile.opusPtime,
+                    useDtx: profile.opusDtx,
+                  });
                   const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
                   await pcRef.current.setLocalDescription(tunedOffer);
                   wsRef.current.send(
@@ -798,6 +817,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       const connectSecretWs = () => {
         if (isCancelled) return;
         const ws = new WebSocket(getRealtimeWsUrl());
+        ws.binaryType = 'arraybuffer';
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -815,15 +835,16 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               baptismalName: user.baptismalName || user.fullName,
               role: user.role === 'priest' ? 'priest' : 'child',
               isMicOn: isMicOnRef.current && Boolean(streamRef.current?.getAudioTracks().length),
-              isVideoOn: Boolean(streamRef.current?.getVideoTracks().length),
+              isVideoOn: !voiceOnlyModeRef.current && Boolean(streamRef.current?.getVideoTracks().length),
             })
           );
+          ws.send(JSON.stringify({ type: 'ws-ping', t: Date.now() }));
           if (keepaliveTimer) clearInterval(keepaliveTimer);
           keepaliveTimer = window.setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'ws-ping' }));
+              ws.send(JSON.stringify({ type: 'ws-ping', t: Date.now() }));
             }
-          }, 15000);
+          }, 7000);
         };
 
         ws.onclose = () => {
@@ -835,10 +856,39 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
         };
 
         ws.onmessage = async (event) => {
+          if (event.data instanceof ArrayBuffer) {
+            if (liveKitRoomRef.current) return;
+            wsAudioPlayerRef.current?.playBinaryFrame(
+              event.data,
+              (senderPeerId) => {
+                if (senderPeerId === selfPeerIdRef.current) return true;
+                return Boolean(
+                  (iceStateRef.current === 'connected' || iceStateRef.current === 'completed') &&
+                    webrtcAudioFlowingRef.current &&
+                    remoteStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
+                );
+              },
+              false
+            );
+            return;
+          }
+
           try {
             const data = JSON.parse(event.data);
 
             if (data.type === 'ws-pong') {
+              if (typeof data.t === 'number') {
+                const measured = Math.max(1, Math.min(9999, Date.now() - data.t));
+                wsRttMsRef.current = measured;
+                setLiveRttMs((prev) => (prev === null ? measured : Math.round(prev * 0.45 + measured * 0.55)));
+                if (!remotePeerIdRef.current) {
+                  const nextTier = classifyLiveNetworkTier({ rttMs: null, lossPct: 0, wsRttMs: measured });
+                  if (nextTier !== networkTierRef.current) {
+                    setNetworkTier(nextTier);
+                    wsAudioPlayerRef.current?.setNetworkTier(voiceOnlyModeRef.current ? 'weak' : nextTier);
+                  }
+                }
+              }
               return;
             } else if (data.type === 'request-video-relay') {
               if (liveKitRoomRef.current || !data.senderPeerId || data.senderPeerId === selfPeerIdRef.current) return;
@@ -862,7 +912,13 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 webrtcAudioFlowingRef.current &&
                 Boolean(remoteStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted));
               if (!hasVerifiedWebRtcAudio) {
-                wsAudioPlayerRef.current?.playChunk(data.senderPeerId, data.pcm16, data.sr || 16000, false);
+                wsAudioPlayerRef.current?.playChunk(
+                  data.senderPeerId,
+                  data.pcm16,
+                  data.sr || 16000,
+                  false,
+                  data.codec === 'adpcm' ? 'adpcm' : 'pcm16'
+                );
               }
               return;
             }
@@ -892,7 +948,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
               setRemoteIsVideoOn(target.isVideoOn !== false);
               const pc = createPC(rtcConfig, ws, target.peerId);
               const offer = await pc.createOffer();
-              const tunedSdp = preferRobustOpusSdp(offer.sdp);
+              const profile = getAudioProfileForTier(networkTierRef.current);
+              const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+                maxAverageBitrate: profile.opusMaxBitrate,
+                ptime: profile.opusPtime,
+                useDtx: profile.opusDtx,
+              });
               const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
               await pc.setLocalDescription(tunedOffer);
               ws.send(
@@ -959,7 +1020,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 await flushIce(pc);
                 if (isOffer) {
                   const answer = await pc.createAnswer();
-                  const tunedAnswerSdp = preferRobustOpusSdp(answer.sdp);
+                  const profile = getAudioProfileForTier(networkTierRef.current);
+                  const tunedAnswerSdp = preferRobustOpusSdp(answer.sdp, {
+                    maxAverageBitrate: profile.opusMaxBitrate,
+                    ptime: profile.opusPtime,
+                    useDtx: profile.opusDtx,
+                  });
                   const tunedAnswer = tunedAnswerSdp ? { type: answer.type, sdp: tunedAnswerSdp } : answer;
                   await pc.setLocalDescription(tunedAnswer);
                   ws.send(
@@ -1105,6 +1171,7 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       }
 
       if (
+        !voiceOnlyModeRef.current &&
         !remoteVideoHasFramesRef.current &&
         remoteIsVideoOnRef.current &&
         wsRef.current?.readyState === WebSocket.OPEN &&
@@ -1122,26 +1189,34 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       if (pcRef.current) {
         let verifiedAudio = true;
         try {
-          const stats = await pcRef.current.getStats();
-          let inboundAudioBytes = 0;
-          stats.forEach((report) => {
-            if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-              inboundAudioBytes += Number(report.bytesReceived || 0);
-            }
+          applyReceiverPlayoutHint(pcRef.current, networkTierRef.current);
+          const qStats = await extractPcQualityStats(pcRef.current);
+          if (qStats.rttMs !== null) {
+            setLiveRttMs(qStats.rttMs);
+          }
+          const nextTier = classifyLiveNetworkTier({
+            rttMs: qStats.rttMs,
+            lossPct: qStats.lossPct,
+            wsRttMs: wsRttMsRef.current,
           });
+          if (nextTier !== networkTierRef.current) {
+            setNetworkTier(nextTier);
+            syncSecretConnectionsQoS(nextTier, voiceOnlyModeRef.current);
+          }
+
           const hasUnmutedTrack = Boolean(
             remoteStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
           );
           const prev = inboundAudioStatsRef.current;
           const wasFlowing = webrtcAudioFlowingRef.current;
 
-          if (inboundAudioBytes > prev.bytes && hasUnmutedTrack) {
+          if (qStats.inboundAudioBytes > prev.bytes && hasUnmutedTrack) {
             webrtcAudioFlowingRef.current = true;
-            inboundAudioStatsRef.current = { bytes: inboundAudioBytes, stalledChecks: 0 };
+            inboundAudioStatsRef.current = { bytes: qStats.inboundAudioBytes, stalledChecks: 0 };
           } else {
             const nextStalls = prev.stalledChecks + 1;
-            inboundAudioStatsRef.current = { bytes: inboundAudioBytes, stalledChecks: nextStalls };
-            const confirmedBroken = inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 2;
+            inboundAudioStatsRef.current = { bytes: qStats.inboundAudioBytes, stalledChecks: nextStalls };
+            const confirmedBroken = qStats.inboundAudioBytes === 0 || !wasFlowing || nextStalls >= 2;
             if (remoteIsMicOnRef.current && confirmedBroken && wsRef.current?.readyState === WebSocket.OPEN && remotePeerIdRef.current) {
               verifiedAudio = false;
               webrtcAudioFlowingRef.current = false;
@@ -1156,30 +1231,14 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           }
 
           if (isMicOnRef.current) {
-            let audioFound = false;
-            let packetsSent = 0;
-            stats.forEach((report) => {
-              if (report.type === 'outbound-rtp' && report.kind === 'audio') {
-                audioFound = true;
-                packetsSent += Number(report.packetsSent || 0);
-              }
-            });
-            if (!audioFound || packetsSent === 0) {
+            if (!qStats.outboundAudioFound || qStats.outboundAudioPackets === 0) {
               verifiedAudio = false;
               setAudioRelayForced(true);
             }
           }
 
-          if (isVideoOnRef.current) {
-            let found = false;
-            let framesSent = 0;
-            stats.forEach((report) => {
-              if (report.type === 'outbound-rtp' && report.kind === 'video') {
-                found = true;
-                framesSent += Number(report.framesSent || 0);
-              }
-            });
-            if (!found || framesSent === 0) {
+          if (isVideoOnRef.current && !voiceOnlyModeRef.current) {
+            if (!qStats.outboundVideoFound || qStats.outboundVideoFrames === 0) {
               setVideoRelayForced(true);
             }
           }
@@ -1190,8 +1249,8 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       }
     };
 
-    const initialStatsTimer = window.setTimeout(checkMediaStats, 450);
-    const intervalStatsTimer = window.setInterval(checkMediaStats, 900);
+    const initialStatsTimer = window.setTimeout(checkMediaStats, 300);
+    const intervalStatsTimer = window.setInterval(checkMediaStats, 600);
 
     return () => {
       clearInterval(healthCheck);
@@ -1218,9 +1277,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
       getWs: () => wsRef.current,
       getVideoElement: () => localVideoRef.current,
       getLocalStream: () => streamRef.current,
-      isVideoEnabled: () => isVideoOnRef.current,
+      isVideoEnabled: () => isVideoOnRef.current && !voiceOnlyModeRef.current,
       isMicEnabled: () => isMicOnRef.current,
+      getNetworkTier: () => (voiceOnlyModeRef.current ? 'weak' : networkTierRef.current),
+      isVoiceOnlyMode: () => voiceOnlyModeRef.current,
       shouldSendVideo: () =>
+        !voiceOnlyModeRef.current &&
         !liveKitRoomRef.current &&
         !liveKitActiveRef.current &&
         isVideoOnRef.current &&
@@ -1241,6 +1303,50 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
     };
   }, [wsRelayActive, videoRelayForced, audioRelayForced, wsConnected, roomId, liveKitActive]);
 
+  const handleToggleVoiceOnlyMode = () => {
+    unlockSecretAudio();
+    const nextVoiceOnly = !voiceOnlyMode;
+    setVoiceOnlyMode(nextVoiceOnly);
+    voiceOnlyModeRef.current = nextVoiceOnly;
+
+    const tracks = streamRef.current?.getVideoTracks() || [];
+    if (nextVoiceOnly) {
+      tracks.forEach((t) => {
+        t.enabled = false;
+      });
+      if (liveKitRoomRef.current?.localParticipant?.videoTrackPublications) {
+        liveKitRoomRef.current.localParticipant.videoTrackPublications.forEach((pub: any) => {
+          pub.mute?.().catch(() => {});
+        });
+      }
+      isVideoOnRef.current = false;
+      setIsVideoOn(false);
+    } else {
+      tracks.forEach((t) => {
+        t.enabled = true;
+      });
+      if (liveKitRoomRef.current?.localParticipant?.videoTrackPublications) {
+        liveKitRoomRef.current.localParticipant.videoTrackPublications.forEach((pub: any) => {
+          pub.unmute?.().catch(() => {});
+        });
+      }
+      const hasCam = tracks.length > 0;
+      isVideoOnRef.current = hasCam;
+      setIsVideoOn(hasCam);
+    }
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'room-media-state',
+          isMicOn: isMicOnRef.current,
+          isVideoOn: !nextVoiceOnly && tracks.length > 0,
+        })
+      );
+    }
+    syncSecretConnectionsQoS(networkTierRef.current, nextVoiceOnly);
+  };
+
   const handleCycleLightMode = () => {
     const next: VideoLightMode = lightMode === 'auto' ? 'night' : lightMode === 'night' ? 'day' : 'auto';
     setLightMode(next);
@@ -1255,13 +1361,20 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
     }
     setRequestingMedia(true);
     try {
+      const hdAudio = getVoiceOptimizedAudioConstraints();
       const candidates: MediaStreamConstraints[] = [
         {
-          video: { facingMode, width: { ideal: 1280, min: 320 }, height: { ideal: 720, min: 180 }, frameRate: { ideal: 30, max: 30 } },
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, sampleRate: 48000 },
+          video: {
+            facingMode,
+            width: { ideal: networkTierRef.current === 'weak' ? 426 : 1280, min: 240 },
+            height: { ideal: networkTierRef.current === 'weak' ? 240 : 720, min: 180 },
+            frameRate: { ideal: networkTierRef.current === 'weak' ? 15 : 30, max: 30 },
+          },
+          audio: hdAudio,
         },
-        { video: { facingMode }, audio: true },
+        { video: { facingMode }, audio: hdAudio },
         { video: true, audio: true },
+        { audio: hdAudio },
         { video: true },
       ];
       let stream: MediaStream | null = null;
@@ -1356,7 +1469,12 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
           if (pcRef.current.signalingState === 'stable') {
             try {
               const offer = await pcRef.current.createOffer();
-              const tunedSdp = preferRobustOpusSdp(offer.sdp);
+              const profile = getAudioProfileForTier(networkTierRef.current);
+              const tunedSdp = preferRobustOpusSdp(offer.sdp, {
+                maxAverageBitrate: profile.opusMaxBitrate,
+                ptime: profile.opusPtime,
+                useDtx: profile.opusDtx,
+              });
               const tunedOffer = tunedSdp ? { type: offer.type, sdp: tunedSdp } : offer;
               await pcRef.current.setLocalDescription(tunedOffer);
               if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1979,6 +2097,25 @@ export const SecretConfessionRoom: React.FC<SecretConfessionRoomProps> = ({
                 <span className="hidden sm:inline">
                   {lightMode === 'night' ? 'የሌሊት ብርሃን+' : lightMode === 'day' ? 'የቀን HD' : 'ቀን/ሌሊት Auto'}
                 </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleVoiceOnlyMode}
+                title="በጣም ደካማ ኔትወርክ ላይ ቪዲዮን በማቆም ድምፅ ብቻ በፍጥነት እንዲደርስ ያደርጋል"
+                className={`px-2.5 py-2 rounded-xl border text-xs font-extrabold transition flex items-center gap-1.5 ${
+                  voiceOnlyMode
+                    ? 'bg-emerald-600 border-emerald-400 text-stone-950 shadow'
+                    : networkTier === 'weak'
+                    ? 'bg-amber-950/80 border-amber-500 text-amber-200'
+                    : 'bg-stone-900 border-stone-700 text-stone-200 hover:border-emerald-500/60'
+                }`}
+              >
+                <Zap className={`w-3.5 h-3.5 ${voiceOnlyMode ? 'text-stone-950' : networkTier === 'weak' ? 'text-amber-400' : 'text-emerald-400'}`} />
+                <span>{voiceOnlyMode ? 'ድምፅ ብቻ' : 'ደካማ ኔት'}</span>
+                {liveRttMs !== null && (
+                  <span className="font-mono text-[10px] opacity-85">{liveRttMs}ms</span>
+                )}
               </button>
 
               <button
